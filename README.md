@@ -1,4 +1,4 @@
-# 微言 · WeiboChatToWeChat
+# 微言 · Weibo group user scan
 
 > **本地优先的微博群聊归档、跨群用户追踪与可视化阅读客户端**
 
