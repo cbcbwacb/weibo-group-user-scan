@@ -6,16 +6,18 @@ import os
 import time
 import random
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import requests
+from requests.adapters import HTTPAdapter
 import urllib3
 
 from .types import msg_type_name
 from .parser import parse_messages
 from .db import (
-    init_db, save_groups, save_message, save_media_file,
+    init_db, save_groups, save_message, save_messages_batch, save_media_file,
     get_latest_mid, get_skip_gids, get_target_gids, all_groups_enabled,
     set_group_crawl_status, get_group_list,
 )
@@ -112,6 +114,9 @@ def _request_with_retry(session: requests.Session, method: str, url: str,
 
 def make_session(cookie: str) -> requests.Session:
     session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
     session.verify = False
     session.headers.update(HEADERS)
     session.headers["Cookie"] = cookie
@@ -298,6 +303,7 @@ class Crawler:
         # 后续运行：从最新页向前翻，直到与已存边界重叠。
         new_count = 0
         media_count = 0
+        watched_uids: set[int] = set()
         cursor = ""
         seen_cursors: set[str] = set()
         max_pages = 10_000
@@ -312,18 +318,10 @@ class Crawler:
             parsed = parse_messages(msgs, default_gid=gid)
             for pm in parsed:
                 pm["group_name"] = pm.get("group_name") or name
-                if save_message(pm):
-                    new_count += 1
-                    for attachment in pm.get("attachments", []):
-                        fid = attachment.get("fid", "")
-                        url = attachment.get("url", "")
-                        if not fid or not url:
-                            continue
-                        save_media_file(
-                            fid=fid, gid=gid, mid=pm["mid"],
-                            media_type=int(attachment.get("media_type", 0)), orig_url=url,
-                        )
-                        media_count += 1
+            batch_res = save_messages_batch(parsed, queue_media_files=True)
+            new_count += batch_res["inserted"]
+            media_count += batch_res["media_queued"]
+            watched_uids.update(batch_res["watched_uids"])
             if last_mid in page_mids or len(msgs) < 50:
                 break
             next_cursor = _raw_mid(msgs[0])
@@ -331,7 +329,7 @@ class Crawler:
                 raise RuntimeError("消息翻页游标没有前进")
             seen_cursors.add(next_cursor)
             cursor = next_cursor
-            _jitter_sleep(0.3)
+            _jitter_sleep(0.15)
         else:
             raise RuntimeError("消息翻页超过安全上限")
 
@@ -341,7 +339,8 @@ class Crawler:
             refresh_group_range(gid)
             log.info("  ⇣ [%s] +%d 条新消息 (%d 个文件)",
                      name, new_count, media_count)
-        return {"new": new_count, "total": new_count, "media": media_count}
+        return {"new": new_count, "total": new_count, "media": media_count,
+                "watched_uids": sorted(watched_uids)}
 
     def _backfill_group(self, gid: int, name: str,
                         since_time: int | None = None,
@@ -357,6 +356,7 @@ class Crawler:
         """
         new_count = 0
         media_count = 0
+        watched_uids: set[int] = set()
         cursor = start_mid or ""
         seen_cursors: set[str] = set()
         reached_boundary = False
@@ -371,23 +371,18 @@ class Crawler:
                 break
             parsed = parse_messages(msgs, default_gid=gid)
             hit_time_boundary = False
+            to_save: list[dict] = []
             for pm in parsed:
                 if since_time and pm["created_at"] < since_time:
                     hit_time_boundary = True
                     continue
                 pm["group_name"] = pm.get("group_name") or name
-                if save_message(pm):
-                    new_count += 1
-                    for attachment in pm.get("attachments", []):
-                        fid = attachment.get("fid", "")
-                        url = attachment.get("url", "")
-                        if not fid or not url:
-                            continue
-                        save_media_file(
-                            fid=fid, gid=gid, mid=pm["mid"],
-                            media_type=int(attachment.get("media_type", 0)), orig_url=url,
-                        )
-                        media_count += 1
+                to_save.append(pm)
+            if to_save:
+                batch_res = save_messages_batch(to_save, queue_media_files=True)
+                new_count += batch_res["inserted"]
+                media_count += batch_res["media_queued"]
+                watched_uids.update(batch_res["watched_uids"])
             if hit_time_boundary or len(msgs) < 50:
                 reached_boundary = True
                 break
@@ -395,9 +390,7 @@ class Crawler:
             if not next_cursor or next_cursor == cursor or next_cursor in seen_cursors:
                 raise RuntimeError("历史回填游标没有前进")
             seen_cursors.add(next_cursor); cursor = next_cursor
-            from .db import refresh_group_range
-            refresh_group_range(gid)
-            _jitter_sleep(1.0)
+            _jitter_sleep(0.25)
         else:
             reached_boundary = False
 
@@ -407,18 +400,20 @@ class Crawler:
             log.info("  ⬇ [%s] 回填 %d 条历史 (%d 个文件)",
                      name, new_count, media_count)
         return {"new": new_count, "total": new_count, "media": media_count,
-                "backfill_complete": reached_boundary, "next_cursor": cursor}
+                "backfill_complete": reached_boundary, "next_cursor": cursor,
+                "watched_uids": sorted(watched_uids)}
 
     def backfill_chunk(self, gid: int, name: str, cursor: str = "",
-                       pages: int = 5) -> dict:
+                       pages: int = 20) -> dict:
         return self._backfill_group(gid, name, start_mid=cursor or None,
-                                    max_pages=max(1, min(pages, 20)))
+                                    max_pages=max(1, min(pages, 50)))
 
     def crawl_all(self, download_media: bool = False,
-                  group_interval: float = 1.5,
+                  group_interval: float = 0.3,
                   since_time: int | None = None,
                   gid: int = 0,
-                  backfill_page_limit: int | None = None) -> dict:
+                  backfill_page_limit: int | None = None,
+                  max_workers: int = 4) -> dict:
         """爬取所有群的消息
 
         Args:
@@ -426,15 +421,13 @@ class Crawler:
                         None → 首次运行回填到接口可获取的最早边界
             gid: 指定群 gid，0 表示爬取所有群
         """
-        # Group discovery is intentionally manual. Crawling only uses the last
-        # explicitly synced group list stored in SQLite.
         groups = get_group_list(targets_only=False)
         if gid:
             groups = [g for g in groups if g["gid"] == gid]
             if not groups:
                 log.warning("gid=%d 不在群列表中", gid)
                 return {"groups": 0, "groups_with_new": 0,
-                        "new_messages": 0, "media_pending": 0}
+                        "new_messages": 0, "media_pending": 0, "watched_uids": []}
         else:
             targets = get_target_gids()
             if not all_groups_enabled():
@@ -445,10 +438,11 @@ class Crawler:
         total_new = 0
         total_media = 0
         groups_with_new = 0
+        watched_uids: set[int] = set()
         errors: list[dict] = []
         auth_expired = False
 
-        for g in groups:
+        def _crawl_one(g: dict) -> dict:
             started = time.monotonic()
             try:
                 result = self.crawl_group(g["gid"], g["name"],
@@ -459,30 +453,45 @@ class Crawler:
                     from .db import set_group_backfill_cursor
                     set_group_backfill_cursor(g["gid"], result.get("next_cursor", ""),
                                               bool(result.get("backfill_complete")))
-                if result["new"] > 0:
-                    total_new += result["new"]
-                    total_media += result["media"]
-                    groups_with_new += 1
                 set_group_crawl_status(
                     g["gid"], success=True,
                     elapsed_ms=int((time.monotonic() - started) * 1000),
                     backfill_complete=result.get("backfill_complete"),
                 )
-                _jitter_sleep(group_interval, 0.15)
+                return {"ok": True, "gid": g["gid"], "name": g["name"], "result": result}
             except Exception as e:
-                if isinstance(e, AuthExpiredError):
-                    auth_expired = True
                 log.warning("  ✗ [%s] 错误: %s", g["name"], e)
                 set_group_crawl_status(
                     g["gid"], success=False,
                     elapsed_ms=int((time.monotonic() - started) * 1000), error=str(e),
                 )
-                errors.append({"gid": g["gid"], "name": g["name"], "error": str(e)})
-                _jitter_sleep(group_interval, 0.15)
+                return {"ok": False, "gid": g["gid"], "name": g["name"],
+                        "error": str(e), "auth_expired": isinstance(e, AuthExpiredError)}
 
-        # Media and link downloads are handled by independent service workers.
-        # Keeping them out of this path guarantees that the five-minute message
-        # poll cannot be blocked by a large historical media backlog.
+        workers = max(1, min(max_workers, len(groups))) if len(groups) > 1 else 1
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                outcomes = list(pool.map(_crawl_one, groups))
+        else:
+            outcomes = []
+            for idx, g in enumerate(groups):
+                outcomes.append(_crawl_one(g))
+                if idx + 1 < len(groups) and group_interval > 0:
+                    _jitter_sleep(group_interval, 0.15)
+
+        for outcome in outcomes:
+            if outcome["ok"]:
+                res = outcome["result"]
+                if res["new"] > 0:
+                    total_new += res["new"]
+                    total_media += res["media"]
+                    groups_with_new += 1
+                watched_uids.update(res.get("watched_uids") or ())
+            else:
+                if outcome.get("auth_expired"):
+                    auth_expired = True
+                errors.append({"gid": outcome["gid"], "name": outcome["name"],
+                               "error": outcome["error"]})
 
         return {
             "groups": len(groups),
@@ -491,6 +500,7 @@ class Crawler:
             "media_pending": total_media,
             "errors": errors,
             "auth_expired": auth_expired,
+            "watched_uids": sorted(watched_uids),
         }
 
     def probe_boundary(self, gid: int, name: str = "") -> dict:
@@ -600,14 +610,13 @@ class Crawler:
         return boundary
 
     def download_all_media(self):
-        """下载所有待处理的媒体文件（逐个下载直到队列清空）"""
+        """并发下载所有待处理的媒体文件直到队列清空"""
         total = 0
         while True:
-            count = download_pending(limit=10)
+            count = download_pending(limit=24)
             if count == 0:
                 break
             total += count
-            _jitter_sleep(0.3)
         if total > 0:
             log.info("媒体下载完成: %d 个", total)
 

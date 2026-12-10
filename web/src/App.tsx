@@ -20,10 +20,14 @@ async function api<T>(path:string, init?:RequestInit):Promise<T>{
   if(!response.ok)throw new Error(body?.detail||body?.message||'操作失败')
   return body
 }
-const fmtTime=(n:number)=>n?new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false}).format(n):''
-const fmtDate=(n:number)=>new Intl.DateTimeFormat('zh-CN',{month:'long',day:'numeric',weekday:'short'}).format(n)
+const TIME_FMT=new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false})
+const DATE_FMT=new Intl.DateTimeFormat('zh-CN',{month:'long',day:'numeric',weekday:'short'})
+const DAY_KEY_FMT=new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit'})
+const fmtTime=(n:number)=>n?TIME_FMT.format(n):''
+const fmtDate=(n:number)=>DATE_FMT.format(n)
+const fmtDayKey=(n:number)=>DAY_KEY_FMT.format(n)
 const fmtBytes=(n=0)=>n>1024**3?`${(n/1024**3).toFixed(1)} GB`:n>1024**2?`${(n/1024**2).toFixed(1)} MB`:`${Math.round(n/1024)} KB`
-const relative=(n:number)=>{if(!n)return'暂无';const d=Date.now()-n;if(d<60e3)return'刚刚';if(d<3600e3)return`${Math.floor(d/60e3)} 分钟前`;if(d<86400e3)return`${Math.floor(d/3600e3)} 小时前`;return new Date(n).toLocaleDateString('zh-CN')}
+const relative=(n:number)=>{if(!n)return'暂无';const d=Date.now()-n;if(d<60e3)return'刚刚';if(d<3600e3)return`${Math.floor(d/60e3)} 分钟前`;if(d<86400e3)return`${Math.floor(d/3600e3)} 小时前`;return DAY_KEY_FMT.format(n)}
 
 function Avatar({src,name,size=42}:{src?:string;name:string;size?:number}){
   const[failed,setFailed]=useState(false);useEffect(()=>setFailed(false),[src])
@@ -59,22 +63,47 @@ function MediaView({items}:{items:Media[]}){
   })}</div>{preview&&<ImagePreviewModal item={preview} onClose={()=>setPreview(null)}/>}</>
 }
 
+const VIRTUAL_THRESHOLD=160
+const ESTIMATED_ROW_HEIGHT=88
+const VIRTUAL_OVERSCAN=24
+
 function MessageList({messages,loading,hasMore,onMore,showGroup,stickToLatest=true,onContext,highlightedMid,compact=false,hasNewer=false,loadingNewer=false,onNewer}:{messages:Message[];loading:boolean;hasMore:boolean;onMore:()=>void;showGroup?:boolean;stickToLatest?:boolean;onContext?:(message:Message)=>void;highlightedMid?:string;compact?:boolean;hasNewer?:boolean;loadingNewer?:boolean;onNewer?:()=>void}){
-  const ref=useRef<HTMLDivElement>(null);const previousHeight=useRef(0);const initialized=useRef(false);const highlightedOnce=useRef(false);const[nearBottom,setNearBottom]=useState(true)
-  useEffect(()=>{const el=ref.current;if(!el)return;if(!messages.length){initialized.current=false;return}if(previousHeight.current){el.scrollTop+=el.scrollHeight-previousHeight.current;previousHeight.current=0}else if(stickToLatest&&(!initialized.current||nearBottom)){el.scrollTop=el.scrollHeight}initialized.current=true},[messages.length,stickToLatest])
+  const ref=useRef<HTMLDivElement>(null);const previousHeight=useRef(0);const initialized=useRef(false);const highlightedOnce=useRef(false);const nearBottomRef=useRef(true);const[nearBottom,setNearBottom]=useState(true)
+  const[scrollRange,setScrollRange]=useState({top:0,height:800})
+  const ordered=useMemo(()=>{
+    const list=messages.slice().reverse()
+    let prevDay=''
+    return list.map(m=>{
+      const current=fmtDayKey(m.created_at)
+      const divider=current!==prevDay
+      prevDay=current
+      return {m,divider}
+    })
+  },[messages])
+  const useVirtual=ordered.length>VIRTUAL_THRESHOLD&&!highlightedMid
+  const visibleSlice=useMemo(()=>{
+    if(!useVirtual)return {start:0,end:ordered.length,topPad:0,bottomPad:0}
+    const start=Math.max(0,Math.floor(scrollRange.top/ESTIMATED_ROW_HEIGHT)-VIRTUAL_OVERSCAN)
+    const count=Math.ceil(scrollRange.height/ESTIMATED_ROW_HEIGHT)+VIRTUAL_OVERSCAN*2
+    const end=Math.min(ordered.length,start+count)
+    return {start,end,topPad:start*ESTIMATED_ROW_HEIGHT,bottomPad:(ordered.length-end)*ESTIMATED_ROW_HEIGHT}
+  },[useVirtual,ordered.length,scrollRange.top,scrollRange.height])
+
+  useEffect(()=>{const el=ref.current;if(!el)return;if(!messages.length){initialized.current=false;return}if(previousHeight.current){el.scrollTop+=el.scrollHeight-previousHeight.current;previousHeight.current=0}else if(stickToLatest&&(!initialized.current||nearBottomRef.current)){el.scrollTop=el.scrollHeight}initialized.current=true},[messages.length,stickToLatest])
   useEffect(()=>{highlightedOnce.current=false},[highlightedMid])
   useEffect(()=>{if(highlightedOnce.current||!highlightedMid||!ref.current)return;const target=Array.from(ref.current.querySelectorAll<HTMLElement>('[data-mid]')).find(el=>el.dataset.mid===highlightedMid);if(target){target.scrollIntoView({block:'center'});highlightedOnce.current=true}},[highlightedMid,messages.length])
   const requestMore=()=>{if(!loading&&hasMore&&ref.current){previousHeight.current=ref.current.scrollHeight;onMore()}}
   const requestNewer=()=>{if(!loadingNewer&&hasNewer)onNewer?.()}
-  let day=''
-  return <div className={`message-scroll${compact?' compact':''}`} ref={ref} onScroll={e=>{const el=e.currentTarget;const bottom=el.scrollHeight-el.scrollTop-el.clientHeight;setNearBottom(bottom<120);if(el.scrollTop<120)requestMore();if(compact&&bottom<120)requestNewer()}}>
+  return <div className={`message-scroll${compact?' compact':''}`} ref={ref} onScroll={e=>{const el=e.currentTarget;const bottom=el.scrollHeight-el.scrollTop-el.clientHeight;const isNear=bottom<120;if(isNear!==nearBottomRef.current){nearBottomRef.current=isNear;setNearBottom(isNear)}if(useVirtual&&(Math.abs(el.scrollTop-scrollRange.top)>ESTIMATED_ROW_HEIGHT*4||el.clientHeight!==scrollRange.height)){setScrollRange({top:el.scrollTop,height:el.clientHeight||800})}if(el.scrollTop<120)requestMore();if(compact&&bottom<120)requestNewer()}}>
     {!compact&&<div className="load-row">{loading?'正在读取…':hasMore?<button className="text-button" onClick={requestMore}>加载更早消息</button>:'已到达当前归档起点'}</div>}
     {compact&&<div className="context-edge">{loading?'正在加载更早消息…':hasMore?'继续向上滚动加载':'已到达最早归档消息'}</div>}
     {stickToLatest&&!nearBottom&&<button className="jump-latest" onClick={()=>{if(ref.current)ref.current.scrollTop=ref.current.scrollHeight}}>跳到最新消息 ↓</button>}
     {!messages.length&&!loading&&<Empty title="这里还没有消息" text="选择目标群并点击立即抓取。"/>}
-    {messages.slice().reverse().map(m=>{const current=new Date(m.created_at).toLocaleDateString('zh-CN');const divider=current!==day;day=current
+    {visibleSlice.topPad>0&&<div style={{height:visibleSlice.topPad}} aria-hidden="true"/>}
+    {ordered.slice(visibleSlice.start,visibleSlice.end).map(({m,divider})=>{
       if(m.msg_type===1000||m.recall_mids?.length)return <div key={m.mid} data-mid={m.mid} className={m.mid===highlightedMid?'context-target':''}>{divider&&<div className="date-separator">{fmtDate(m.created_at)}</div>}<div className="system-message">{m.text||m.msg_type_name||'消息已撤回'}{onContext&&<button className="context-button" onClick={()=>onContext(m)}>查看上下文</button>}</div></div>
       return <div key={m.mid} data-mid={m.mid} className={m.mid===highlightedMid?'context-target':''}>{divider&&<div className="date-separator">{fmtDate(m.created_at)}</div>}<div className="message-row"><Avatar src={m.sender_avatar} name={m.sender_name} size={36}/><div className="bubble-wrap"><div className="message-meta"><strong>{m.sender_name||m.sender_id}</strong>{showGroup&&<span className="group-pill">{m.group_name||m.gid}</span>}<time>{fmtTime(m.created_at)}</time>{onContext&&<button className="context-button" onClick={()=>onContext(m)}>查看上下文</button>}</div><div className="bubble">{m.text&&<p>{m.text}</p>}<MediaView items={m.media}/></div></div></div></div>})}
+    {visibleSlice.bottomPad>0&&<div style={{height:visibleSlice.bottomPad}} aria-hidden="true"/>}
     {compact&&<div className="context-edge">{loadingNewer?'正在加载更新消息…':hasNewer?'继续向下滚动加载':'已到达最新归档消息'}</div>}
   </div>
 }
@@ -168,13 +197,13 @@ function Settings({service,onRefresh,groups,reportSettings,onReportSettingsSaved
   const[settings,setSettings]=useState<any>({});const[profiles,setProfiles]=useState<any[]>([]);const[available,setAvailable]=useState<Group[]>([]);const[cookie,setCookie]=useState('');const[busy,setBusy]=useState('');const[notice,setNotice]=useState('')
   const load=useCallback(()=>Promise.all([api<any>('/api/settings'),api<any>('/api/auth/chrome-profiles'),api<any>('/api/groups/available')]).then(([s,p,g])=>{setSettings(s);setProfiles(p.items);setAvailable(g.items)}),[])
   useEffect(()=>{load().catch(e=>setNotice(e.message))},[load])
-  const waitForLogin=async(jobId:number)=>{for(let i=0;i<300;i++){await new Promise(resolve=>setTimeout(resolve,1000));const job=await api<Job>(`/api/jobs/${jobId}`);if(job.status==='succeeded'){setNotice('微博登录成功，Cookie 已自动保存并验证');await load();onRefresh();return}if(job.status==='failed')throw new Error(`登录窗口失败：${job.error||'未知错误'}`)}throw new Error('等待登录超时，请重新打开登录窗口')}
+  const waitForLogin=async(jobId:number)=>{for(let i=0;i<420;i++){await new Promise(resolve=>setTimeout(resolve,1000));const job=await api<Job>(`/api/jobs/${jobId}`);if(job.status==='succeeded'){setNotice('微博登录成功，Cookie 已自动保存并验证');await load();onRefresh();return}if(job.status==='failed')throw new Error(`登录窗口失败：${job.error||'未知错误'}`)}throw new Error('等待登录超时，请重新打开登录窗口')}
   const act=async(name:string,body?:unknown)=>{setBusy(name);setNotice('');try{const result=await api<any>(name.startsWith('auth/')?`/api/${name}`:`/api/actions/${name}`,{method:'POST',body:body?JSON.stringify(body):undefined});setNotice(result.message||'操作已提交');if(name==='auth/login'&&result.job_id)await waitForLogin(result.job_id);else{await load();onRefresh()}}catch(e){setNotice((e as Error).message)}finally{setBusy('')}}
   const saveCookie=async(e:FormEvent)=>{e.preventDefault();setBusy('cookie');try{await api('/api/settings/cookie',{method:'POST',body:JSON.stringify({value:cookie})});setCookie('');setNotice('Cookie 已保存');await load()}catch(e){setNotice((e as Error).message)}finally{setBusy('')}}
   const toggle=async(g:Group)=>{setBusy(`g${g.gid}`);try{await api(`/api/target-groups/${g.gid}`,{method:g.is_target?'DELETE':'POST'});await load();onRefresh()}catch(e){setNotice((e as Error).message)}finally{setBusy('')}}
   const profile=settings.chrome_profile||'Default'
   return <div className="settings-page"><section className="settings-stack">
-    <article className="settings-card"><header><div><span className="eyebrow">WEIBO LOGIN</span><h3>微博登录</h3></div><span className={`state-chip ${settings.cookie_configured?'good':'bad'}`}>{settings.cookie_configured?'已配置':'需要登录'}</span></header><p>后台连续两次获取消息失败时会自动检查 Cookie，并依次尝试 Chrome、专用登录环境和自动打开微博来恢复，无需手动复制 Cookie。</p><div className="profile-row"><select value={profile} onChange={e=>setSettings({...settings,chrome_profile:e.target.value})}>{profiles.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select><button onClick={()=>act('auth/import-chrome',{profile})} disabled={!!busy}>{busy==='auth/import-chrome'?'正在读取…':'从 Chrome 更新'}</button><button onClick={()=>act('auth/login')} disabled={!!busy}>{busy==='auth/login'?'等待登录…':'打开登录窗口'}</button><button onClick={()=>act('validate-cookie')} disabled={!!busy}>立即检测</button></div><form className="manual-cookie" onSubmit={saveCookie}><textarea value={cookie} onChange={e=>setCookie(e.target.value)} placeholder="应急时也可以粘贴完整 Cookie 或 cURL" rows={3}/><button disabled={!cookie.trim()||!!busy}>手动保存</button></form><small>来源：{settings.cookie_source||'—'} · 保存位置：{settings.cookie_storage==='keychain'?'macOS 钥匙串':'本地数据库'} · 自动恢复：{settings.cookie_recovery_status||'idle'}{settings.message_failure_streak?` · 连续失败 ${settings.message_failure_streak}/2`:''}</small>{settings.cookie_recovery_error&&<p className="inline-error">{settings.cookie_recovery_error}</p>}</article>
+    <article className="settings-card"><header><div><span className="eyebrow">WEIBO LOGIN</span><h3>微博登录</h3></div><span className={`state-chip ${settings.cookie_configured?'good':'bad'}`}>{settings.cookie_configured?'已配置':'需要登录'}</span></header><p>在应用内的微博窗口扫码。确认账号后，后台会使用该窗口保留的登录状态尝试提前续期。</p><div className="profile-row"><select value={profile} onChange={e=>setSettings({...settings,chrome_profile:e.target.value})}>{profiles.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select><button onClick={()=>act('auth/import-chrome',{profile})} disabled={!!busy}>{busy==='auth/import-chrome'?'正在读取…':'从 Chrome 更新'}</button><button onClick={()=>act('auth/login')} disabled={!!busy}>{busy==='auth/login'?'等待登录…':'打开微博登录窗口'}</button><button onClick={()=>act('validate-cookie')} disabled={!!busy}>立即检测</button></div><form className="manual-cookie" onSubmit={saveCookie}><textarea value={cookie} onChange={e=>setCookie(e.target.value)} placeholder="应急时也可以粘贴完整 Cookie 或 cURL" rows={3}/><button disabled={!cookie.trim()||!!busy}>手动保存</button></form><small>来源：{settings.cookie_source||'—'} · 保存位置：{settings.cookie_storage==='keychain'?'macOS 钥匙串':'本地数据库'} · 自动续期：{settings.native_login_configured?(settings.cookie_renewal_status==='login_required'?'请重新扫码':settings.cookie_renewal_status==='retry_later'?'稍后重试':'已启用'):'扫码后启用'}{settings.cookie_renewed_at?` · 最近续期：${new Date(settings.cookie_renewed_at).toLocaleString('zh-CN')}`:''} · 自动恢复：{settings.cookie_recovery_status||'idle'}{settings.message_failure_streak?` · 连续失败 ${settings.message_failure_streak}/2`:''}</small>{settings.cookie_recovery_error&&<p className="inline-error">{settings.cookie_recovery_error}</p>}</article>
     <article className="settings-card"><header><div><span className="eyebrow">MESSAGE ARCHIVE</span><h3>消息抓取</h3></div><span className={`state-chip ${service.cycle_running?'wait':'good'}`}>{service.cycle_running?'正在抓取':'每 5 分钟'}</span></header><p>图片和视频只在本地保留最近一个月，每天自动清理一次；原始网络链接和其他文件不受影响。</p><div className="action-row"><button className="primary-button" onClick={()=>act('crawl-now')} disabled={!!busy}>立即抓取消息</button><span>下次：{service.next_cycle_at?new Date(service.next_cycle_at).toLocaleTimeString('zh-CN'):'—'}</span></div></article>
     <article className="settings-card"><header><div><span className="eyebrow">HISTORY</span><h3>历史回填</h3></div><span className={`state-chip ${settings.backfill_paused?'wait':'good'}`}>{settings.backfill_paused?'已暂停':'分批进行中'}</span></header><p>只影响旧消息回填；每五分钟增量抓取始终优先运行。</p><button onClick={()=>act(settings.backfill_paused?'backfill-resume':'backfill-pause')} disabled={!!busy}>{settings.backfill_paused?'继续历史回填':'暂停历史回填'}</button></article>
     <article className="settings-card"><header><div><span className="eyebrow">GROUPS</span><h3>群聊管理</h3></div><button onClick={()=>act('sync-groups')} disabled={!!busy}>立即同步群列表</button></header><p>群列表不会自动刷新；只有点击上方按钮时才同步。</p><div className="target-list">{available.map(g=><button key={g.gid} className={g.is_target?'chosen':''} disabled={!!busy} onClick={()=>toggle(g)}><Avatar src={g.avatar} name={g.name} size={36}/><div><strong>{g.name||g.gid}</strong><small>{g.member_count||0} 位成员 · GID {g.gid}</small></div><span>{g.is_target?'✓':'+'}</span></button>)}</div></article>
@@ -184,9 +213,11 @@ function Settings({service,onRefresh,groups,reportSettings,onReportSettingsSaved
 }
 
 function Dashboard({stats,onReload}:{stats:Stats|null;onReload:(days:number,gid?:number)=>void}){
-  const[days,setDays]=useState(30);if(!stats)return <div className="dashboard"><Empty title="正在整理统计" text="首次构建索引可能需要一点时间。"/></div>
+  const[days,setDays]=useState(30)
+  const heatMap=useMemo(()=>{const m=new Map<string,number>();for(const x of stats?.heatmap||[])m.set(`${x.weekday}:${x.hour}`,x.count);return m},[stats?.heatmap])
+  if(!stats)return <div className="dashboard"><Empty title="正在整理统计" text="首次构建索引可能需要一点时间。"/></div>
   const max=Math.max(1,...stats.daily.map(x=>x.count));const typeMax=Math.max(1,...stats.message_types.map(x=>x.count));const heatMax=Math.max(1,...stats.heatmap.map(x=>x.count))
-  return <div className="dashboard"><header className="dashboard-head"><div><span className="eyebrow">ARCHIVE INSIGHTS</span><h2>归档与运行概览</h2></div><select value={days} onChange={e=>{const n=Number(e.target.value);setDays(n);onReload(n)}}><option value="7">最近 7 天</option><option value="30">最近 30 天</option><option value="90">最近 90 天</option><option value="0">全部时间</option></select></header><div className="metric-grid">{[['消息',stats.messages],['活跃发送者',stats.active_users],['监控消息',stats.watched_messages],['媒体文件',stats.media_done]].map(([l,v])=><article key={String(l)}><span>{l}</span><strong>{Number(v).toLocaleString()}</strong></article>)}</div><div className="dashboard-grid"><section className="chart-card wide"><header><div><span className="eyebrow">MESSAGE VOLUME</span><h3>每日消息趋势</h3></div></header><div className="line-bars">{stats.daily.map(x=><div key={x.day} title={`${x.day} · ${x.count} 条`}><i style={{height:`${Math.max(3,x.count/max*100)}%`}}/><small>{x.day.slice(5)}</small></div>)}</div></section><section className="rank-card"><span className="eyebrow">ACTIVE GROUPS</span><h3>群活跃排行</h3>{stats.active_groups.map((g,i)=><div className="rank" key={g.gid}><b>{i+1}</b><span>{g.name||g.gid}<small>{g.users} 人发言</small></span><strong>{g.count}</strong></div>)}</section><section className="chart-card"><span className="eyebrow">MESSAGE TYPES</span><h3>消息类型</h3><div className="type-bars">{stats.message_types.map(x=><div key={x.name}><span>{x.name}</span><i><b style={{width:`${x.count/typeMax*100}%`}}/></i><strong>{x.count}</strong></div>)}</div></section><section className="chart-card"><span className="eyebrow">WEEK × HOUR</span><h3>活跃时间热力图</h3><div className="heatmap">{Array.from({length:7*24},(_,i)=>{const w=Math.floor(i/24),h=i%24,c=stats.heatmap.find(x=>x.weekday===w&&x.hour===h)?.count||0;return <i key={i} title={`星期${w} ${h}:00 · ${c} 条`} style={{opacity:.08+.92*c/heatMax}}/>})}</div></section></div><section className="health-grid"><article><h3>抓取健康</h3><p className={stats.service?.last_cycle_error?'bad-text':'good-text'}>{stats.service?.last_cycle_error||'最近抓取正常'}</p><dl><div><dt>上次抓取</dt><dd>{relative(stats.service?.last_cycle_at)}</dd></div><div><dt>下次抓取</dt><dd>{fmtTime(stats.service?.next_cycle_at)}</dd></div></dl></article><article><h3>媒体队列</h3><dl><div><dt>已完成</dt><dd>{stats.media_done}</dd></div><div><dt>等待</dt><dd>{stats.media_pending}</dd></div><div><dt>失败</dt><dd>{stats.media_failed}</dd></div></dl></article><article><h3>头像缓存</h3><dl><div><dt>已完成</dt><dd>{stats.avatar_done}</dd></div><div><dt>等待</dt><dd>{stats.avatar_pending}</dd></div><div><dt>失败</dt><dd>{stats.avatar_failed}</dd></div></dl></article><article><h3>本地存储</h3><dl><div><dt>数据库</dt><dd>{fmtBytes(stats.storage.database)}</dd></div><div><dt>媒体</dt><dd>{fmtBytes(stats.storage.media)}</dd></div><div><dt>头像</dt><dd>{fmtBytes(stats.storage.avatars)}</dd></div></dl></article></section></div>
+  return <div className="dashboard"><header className="dashboard-head"><div><span className="eyebrow">ARCHIVE INSIGHTS</span><h2>归档与运行概览</h2></div><select value={days} onChange={e=>{const n=Number(e.target.value);setDays(n);onReload(n)}}><option value="7">最近 7 天</option><option value="30">最近 30 天</option><option value="90">最近 90 天</option><option value="0">全部时间</option></select></header><div className="metric-grid">{[['消息',stats.messages],['活跃发送者',stats.active_users],['监控消息',stats.watched_messages],['媒体文件',stats.media_done]].map(([l,v])=><article key={String(l)}><span>{l}</span><strong>{Number(v).toLocaleString()}</strong></article>)}</div><div className="dashboard-grid"><section className="chart-card wide"><header><div><span className="eyebrow">MESSAGE VOLUME</span><h3>每日消息趋势</h3></div></header><div className="line-bars">{stats.daily.map(x=><div key={x.day} title={`${x.day} · ${x.count} 条`}><i style={{height:`${Math.max(3,x.count/max*100)}%`}}/><small>{x.day.slice(5)}</small></div>)}</div></section><section className="rank-card"><span className="eyebrow">ACTIVE GROUPS</span><h3>群活跃排行</h3>{stats.active_groups.map((g,i)=><div className="rank" key={g.gid}><b>{i+1}</b><span>{g.name||g.gid}<small>{g.users} 人发言</small></span><strong>{g.count}</strong></div>)}</section><section className="chart-card"><span className="eyebrow">MESSAGE TYPES</span><h3>消息类型</h3><div className="type-bars">{stats.message_types.map(x=><div key={x.name}><span>{x.name}</span><i><b style={{width:`${x.count/typeMax*100}%`}}/></i><strong>{x.count}</strong></div>)}</div></section><section className="chart-card"><span className="eyebrow">WEEK × HOUR</span><h3>活跃时间热力图</h3><div className="heatmap">{Array.from({length:7*24},(_,i)=>{const w=Math.floor(i/24),h=i%24,c=heatMap.get(`${w}:${h}`)||0;return <i key={i} title={`星期${w} ${h}:00 · ${c} 条`} style={{opacity:.08+.92*c/heatMax}}/>})}</div></section></div><section className="health-grid"><article><h3>抓取健康</h3><p className={stats.service?.last_cycle_error?'bad-text':'good-text'}>{stats.service?.last_cycle_error||'最近抓取正常'}</p><dl><div><dt>上次抓取</dt><dd>{relative(stats.service?.last_cycle_at)}</dd></div><div><dt>下次抓取</dt><dd>{fmtTime(stats.service?.next_cycle_at)}</dd></div></dl></article><article><h3>媒体队列</h3><dl><div><dt>已完成</dt><dd>{stats.media_done}</dd></div><div><dt>等待</dt><dd>{stats.media_pending}</dd></div><div><dt>失败</dt><dd>{stats.media_failed}</dd></div></dl></article><article><h3>头像缓存</h3><dl><div><dt>已完成</dt><dd>{stats.avatar_done}</dd></div><div><dt>等待</dt><dd>{stats.avatar_pending}</dd></div><div><dt>失败</dt><dd>{stats.avatar_failed}</dd></div></dl></article><article><h3>本地存储</h3><dl><div><dt>数据库</dt><dd>{fmtBytes(stats.storage.database)}</dd></div><div><dt>媒体</dt><dd>{fmtBytes(stats.storage.media)}</dd></div><div><dt>头像</dt><dd>{fmtBytes(stats.storage.avatars)}</dd></div></dl></article></section></div>
 }
 
 export default function App(){
@@ -216,7 +247,8 @@ export default function App(){
       refresh('/api/jobs?limit=8','任务',j=>setJobs(j.items)),
     ])
   },[])
-  const eventRefresh=useRef<()=>void>(()=>{})
+  const sseConnected=useRef(false)
+  const eventRefresh=useRef<(event?:any)=>void>(()=>{})
   useEffect(()=>{document.documentElement.dataset.theme=theme;localStorage.setItem('theme',theme)},[theme])
   const loadConversation=useCallback(async(kind:'group'|'user',id:number,more=false)=>{
     const rid=++requestId.current
@@ -237,8 +269,37 @@ export default function App(){
       if(rid===requestId.current)setLoading(false)
     }
   },[cursor])
-  useEffect(()=>{eventRefresh.current=()=>{refreshMeta();if(tab==='chats'&&selectedGroup)loadConversation('group',selectedGroup.gid);if(tab==='watch'&&selectedUser)loadConversation('user',selectedUser.uid)}},[refreshMeta,tab,selectedGroup?.gid,selectedUser?.uid,loadConversation])
-  useEffect(()=>{refreshMeta();const source=new EventSource('/api/events');source.onmessage=()=>eventRefresh.current();const timer=setInterval(refreshMeta,15000);return()=>{source.close();clearInterval(timer)}},[refreshMeta])
+  useEffect(()=>{eventRefresh.current=(evt?:any)=>{
+    const type=evt?.type||''
+    if(type==='crawl_started'){
+      api<any>('/api/health').then(setService).catch(()=>{})
+      api<any>('/api/jobs?limit=8').then(j=>setJobs(j.items)).catch(()=>{})
+      return
+    }
+    if(type==='backfill_progress'){
+      if(evt?.result?.new>0)refreshMeta()
+      return
+    }
+    refreshMeta()
+    const hasNew=type!=='crawl_complete'||Number(evt?.result?.new_messages||0)>0
+    if(hasNew){
+      if(tab==='chats'&&selectedGroup)loadConversation('group',selectedGroup.gid)
+      if(tab==='watch'&&selectedUser)loadConversation('user',selectedUser.uid)
+    }
+  }},[refreshMeta,tab,selectedGroup?.gid,selectedUser?.uid,loadConversation])
+  useEffect(()=>{
+    refreshMeta()
+    const source=new EventSource('/api/events')
+    source.onopen=()=>{sseConnected.current=true}
+    source.onerror=()=>{sseConnected.current=false}
+    source.onmessage=msg=>{
+      let parsed:any=undefined
+      try{parsed=JSON.parse(msg.data)}catch{}
+      eventRefresh.current(parsed)
+    }
+    const timer=setInterval(()=>{if(!sseConnected.current&&!document.hidden)refreshMeta()},15000)
+    return()=>{sseConnected.current=false;source.close();clearInterval(timer)}
+  },[refreshMeta])
   useEffect(()=>{setMessages([]);setCursor(null);if(tab==='chats'&&selectedGroup)loadConversation('group',selectedGroup.gid);if(tab==='watch'&&selectedUser)loadConversation('user',selectedUser.uid)},[tab,selectedGroup?.gid,selectedUser?.uid])
   const loadStats=useCallback((days=30,gid?:number)=>api<Stats>(`/api/stats?days=${days}${gid?`&gid=${gid}`:''}`).then(setStats).catch(e=>setError(e.message)),[]);useEffect(()=>{if(tab==='stats')loadStats()},[tab,loadStats])
   useEffect(()=>{

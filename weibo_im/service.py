@@ -21,7 +21,7 @@ import uvicorn
 
 from . import db
 from .api import EventHub, create_app
-from .crawler import Crawler, fetch_contacts, fetch_messages, make_session
+from .crawler import Crawler
 from .exporter import export_all
 from . import auth
 from .auth import AuthExpiredError
@@ -43,6 +43,9 @@ LAUNCH_AGENT_PATH = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCH_LABEL}.
 LAUNCH_LOG_PATH = Path.home() / "Library" / "Logs" / "WeiboChatToWeChat.log"
 COOKIE_CHECK_FAILURE_THRESHOLD = 2
 COOKIE_RECOVERY_COOLDOWN_MS = 15 * 60_000
+PROACTIVE_RENEWAL_AGE_MS = 12 * 3600_000
+PROACTIVE_RENEWAL_RETRY_MS = 2 * 3600_000
+PROACTIVE_RENEWAL_CHECK_SECONDS = 30 * 60
 
 
 def _crawl_result_failed(result: dict) -> bool:
@@ -296,15 +299,27 @@ async def run_server(db_path: str, host: str = "127.0.0.1", port: int = 8765,
                 log.critical("Web 主循环已失去响应 %.1f 秒，退出并交给 LaunchAgent 自动恢复", stalled_for)
                 os._exit(75)
 
+    crawler_cache: dict[str, Any] = {"instance": None, "cookie": ""}
+
+    def get_crawler() -> Crawler:
+        current_cookie = auth.get_cookie()
+        inst = crawler_cache["instance"]
+        if inst is not None and crawler_cache["cookie"] == current_cookie:
+            return inst
+        inst = Crawler(db_path)
+        crawler_cache["instance"] = inst
+        crawler_cache["cookie"] = inst.cookie
+        return inst
+
     async def validate_cookie_action():
         async with crawl_lock:
-            crawler = await asyncio.to_thread(Crawler, db_path)
+            crawler = await asyncio.to_thread(get_crawler)
             targets = db.get_target_gids()
             return await asyncio.to_thread(crawler.validate_cookie, next(iter(targets), 0))
 
     async def sync_groups_action():
         async with crawl_lock:
-            crawler = await asyncio.to_thread(Crawler, db_path)
+            crawler = await asyncio.to_thread(get_crawler)
             return await asyncio.to_thread(crawler.sync_groups)
 
     async def trigger_crawl_action():
@@ -314,73 +329,62 @@ async def run_server(db_path: str, host: str = "127.0.0.1", port: int = 8765,
 
     async def import_chrome_action(profile: str):
         result = await asyncio.to_thread(auth.import_from_chrome, profile)
-        validation = await validate_cookie_action()
-        return {**result, "validation": validation}
+        await hub.publish({"type": "cookie_updated", "at": result["updated_at"]})
+        return result
+
+    login_task: asyncio.Task | None = None
+    active_login_job: dict | None = None
+    login_job_lock = asyncio.Lock()
 
     async def login_action():
-        job = await asyncio.to_thread(db.create_job, "login", "manual", 100)
-        async def run_login():
+        nonlocal login_task, active_login_job
+        async def run_login(job: dict):
             await asyncio.to_thread(db.update_job, int(job["id"]), status="running")
             try:
-                result = await asyncio.to_thread(
-                    auth.dedicated_login, 300, validate_cookie_text)
-                validation = await validate_cookie_action()
+                result = await asyncio.to_thread(auth.native_login, True)
                 await asyncio.to_thread(db.update_job, int(job["id"]), status="succeeded",
-                                        result={**result, "validation": validation})
-                await hub.publish({"type": "cookie_updated", "at": int(time.time() * 1000)})
+                                        result={"uid": result["uid"]})
+                await hub.publish({"type": "cookie_updated", "at": result["updated_at"]})
             except Exception as exc:
-                await asyncio.to_thread(db.update_job, int(job["id"]), status="failed", error=str(exc))
-        asyncio.create_task(run_login())
-        return job
+                message = str(exc) if isinstance(exc, auth.AuthError) else "微博登录未能完成"
+                await asyncio.to_thread(db.update_job, int(job["id"]), status="failed", error=message)
 
-    def validate_current_cookie() -> dict:
-        crawler = Crawler(db_path)
-        targets = db.get_target_gids()
-        return crawler.validate_cookie(next(iter(targets), 0))
+        async with login_job_lock:
+            if login_task and not login_task.done():
+                return active_login_job
+            active_login_job = await asyncio.to_thread(db.create_job, "login", "manual", 100)
+            login_task = asyncio.create_task(run_login(active_login_job))
+            return active_login_job
 
-    def validate_cookie_text(cookie_text: str) -> dict:
-        session = make_session(cookie_text)
-        groups = fetch_contacts(session)
-        targets = db.get_target_gids()
-        gid = next(iter(targets), 0) or (int(groups[0]["gid"]) if groups else 0)
-        if gid:
-            fetch_messages(session, gid, count=1)
-        return {"group_count": len(groups), "message_api": True, "tested_gid": gid}
-
-    def automatic_cookie_recovery() -> dict:
-        """Recover from Chrome without requiring the user to copy Cookie text."""
-        profile = db.get_config("chrome_profile", "Default")
-        attempts: list[str] = []
-
-        try:
-            imported = auth.import_from_chrome(profile)
-            return {**imported, "validation": validate_current_cookie(), "method": "chrome_database"}
-        except Exception as exc:
-            attempts.append(f"读取 Chrome：{exc}")
-
-        try:
-            refreshed = auth.refresh_from_dedicated_profile(10, validate_cookie_text)
-            return {**refreshed, "validation": validate_current_cookie(),
-                    "method": "dedicated_browser"}
-        except Exception as exc:
-            attempts.append(f"专用登录环境：{exc}")
-
-        try:
-            auth.wake_chrome_for_weibo(profile)
-            deadline = time.time() + 20
-            last_error = "Chrome 尚未写入新 Cookie"
-            while time.time() < deadline:
-                time.sleep(2)
-                try:
-                    imported = auth.import_from_chrome(profile)
-                    return {**imported, "validation": validate_current_cookie(),
-                            "method": "chrome_auto_wakeup"}
-                except Exception as exc:
-                    last_error = str(exc)
-            attempts.append(f"自动打开微博：{last_error}")
-        except Exception as exc:
-            attempts.append(f"自动打开微博：{exc}")
-        raise AuthExpiredError("；".join(attempts))
+    async def proactive_renewal_loop():
+        delay = 15
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=delay)
+                return
+            except asyncio.TimeoutError:
+                delay = PROACTIVE_RENEWAL_CHECK_SECONDS
+            if not db.get_config("weibo_webview_store", ""):
+                continue
+            now = int(time.time() * 1000)
+            updated = int(db.get_config("cookie_updated_at", "0") or 0)
+            attempted = int(db.get_config("cookie_renewal_attempt_at", "0") or 0)
+            if now - updated < PROACTIVE_RENEWAL_AGE_MS or now - attempted < PROACTIVE_RENEWAL_RETRY_MS:
+                continue
+            try:
+                result = await asyncio.to_thread(auth.native_login, False)
+            except auth.AuthBusyError:
+                continue
+            except auth.AuthExpiredError:
+                db.set_config("cookie_renewal_status", "login_required")
+            except Exception:
+                db.set_config("cookie_renewal_status", "retry_later")
+                log.warning("微博登录后台续期暂未完成")
+            else:
+                db.set_config("cookie_renewal_status", "renewed")
+                db.set_config("cookie_renewed_at", str(result["updated_at"]))
+                await hub.publish({"type": "cookie_updated", "at": result["updated_at"]})
+            db.set_config("cookie_renewal_attempt_at", str(now))
 
     def record_recovery_state(status: str, error: str = ""):
         state["cookie_recovery_status"] = status
@@ -398,7 +402,7 @@ async def run_server(db_path: str, host: str = "127.0.0.1", port: int = 8765,
         streak = int(state.get("message_failure_streak", 0)) + 1
         state["message_failure_streak"] = streak
         db.set_config("message_failure_streak", str(streak))
-        if streak < COOKIE_CHECK_FAILURE_THRESHOLD:
+        if streak < COOKIE_CHECK_FAILURE_THRESHOLD and not _crawl_result_auth_expired(result):
             return result
 
         checked_at = int(time.time() * 1000)
@@ -409,13 +413,16 @@ async def run_server(db_path: str, host: str = "127.0.0.1", port: int = 8765,
         record_recovery_state("checking")
 
         try:
-            validation = validate_current_cookie()
+            auth.validate_identity(auth.get_cookie())
             record_recovery_state("cookie_valid")
-            log.warning("连续两次消息获取失败，但 Cookie 验证有效：%s", validation)
+            log.warning("连续两次消息获取失败，微博登录态仍有效")
             return result
-        except Exception as validation_error:
-            if not _crawl_result_auth_expired(result):
-                log.warning("连续失败后的 Cookie 验证未通过：%s", validation_error)
+        except auth.AuthExpiredError:
+            pass
+        except auth.AuthUnavailableError:
+            record_recovery_state("idle")
+            log.warning("微博暂时无法验证登录；保留当前凭证")
+            return result
 
         last_refresh = int(state.get("last_cookie_refresh_at", 0) or 0)
         if checked_at - last_refresh < COOKIE_RECOVERY_COOLDOWN_MS:
@@ -424,7 +431,8 @@ async def run_server(db_path: str, host: str = "127.0.0.1", port: int = 8765,
 
         record_recovery_state("refreshing")
         try:
-            recovery = automatic_cookie_recovery()
+            recovery = auth.native_login(False)
+            db.set_config("cookie_renewed_at", str(recovery["updated_at"]))
             refreshed_at = int(time.time() * 1000)
             state["last_cookie_refresh_at"] = refreshed_at
             db.set_config("last_cookie_refresh_at", str(refreshed_at))
@@ -435,6 +443,9 @@ async def run_server(db_path: str, host: str = "127.0.0.1", port: int = 8765,
             record_recovery_state("recovered")
             log.info("Cookie 自动恢复成功，消息抓取重试完成")
             return retry
+        except auth.AuthBusyError:
+            record_recovery_state("idle")
+            return result
         except Exception as refresh_error:
             refreshed_at = int(time.time() * 1000)
             state["last_cookie_refresh_at"] = refreshed_at
@@ -442,7 +453,7 @@ async def run_server(db_path: str, host: str = "127.0.0.1", port: int = 8765,
             record_recovery_state("failed", str(refresh_error))
             alert = db.create_system_alert(
                 "cookie-expired", "auth", "微博登录已失效",
-                f"已自动检查并尝试从 Chrome 恢复，但仍失败：{refresh_error}", "error")
+                f"已自动检查并尝试静默续期，但仍失败：{refresh_error}", "error")
             last_notified = int(alert.get("notified_at", 0) or 0)
             if refreshed_at - last_notified > 24 * 3600_000:
                 _macos_notification("微博群聊归档", "自动恢复登录失败，请打开本地页面的登录窗口")
@@ -454,7 +465,7 @@ async def run_server(db_path: str, host: str = "127.0.0.1", port: int = 8765,
     def run_crawl_job(job: dict) -> dict:
         run_id = db.start_crawl_run(int(job["id"]), str(job["trigger_source"]))
         try:
-            crawler = Crawler(db_path)
+            crawler = get_crawler()
             result = crawler.crawl_all(False, 0.3, None, 0, 1)
             result = monitor_and_recover_cookie(result)
             db.finish_crawl_run(run_id, result)
@@ -492,8 +503,11 @@ async def run_server(db_path: str, host: str = "127.0.0.1", port: int = 8765,
                 try:
                     result = await asyncio.to_thread(run_crawl_job, job)
                     await asyncio.to_thread(db.update_job, int(job["id"]), status="succeeded", result=result)
-                    await asyncio.to_thread(export_all, EXPORT_ROOT)
-                    await asyncio.to_thread(_deliver_alerts)
+                    dirty_uids = {int(u) for u in (result.get("watched_uids") or ())}
+                    if dirty_uids:
+                        await asyncio.to_thread(export_all, EXPORT_ROOT, only_uids=dirty_uids, incremental=True)
+                    if dirty_uids:
+                        await asyncio.to_thread(_deliver_alerts)
                     state["last_cycle_error"] = "" if not result.get("errors") else json.dumps(result["errors"], ensure_ascii=False)
                     state["last_cycle_at"] = int(time.time() * 1000)
                     await hub.publish({"type": "crawl_complete", "job_id": job["id"],
@@ -522,10 +536,10 @@ async def run_server(db_path: str, host: str = "127.0.0.1", port: int = 8765,
                 async with crawl_lock:
                     state["backfill_running"] = True
                     try:
-                        crawler = await asyncio.to_thread(Crawler, db_path)
+                        crawler = await asyncio.to_thread(get_crawler)
                         result = await asyncio.to_thread(
                             crawler.backfill_chunk, int(group["gid"]), group["name"],
-                            group.get("backfill_cursor", ""), 5)
+                            group.get("backfill_cursor", ""), 20)
                         await asyncio.to_thread(db.set_group_backfill_cursor, int(group["gid"]),
                                                 result.get("next_cursor", ""),
                                                 bool(result.get("backfill_complete")))
@@ -536,34 +550,78 @@ async def run_server(db_path: str, host: str = "127.0.0.1", port: int = 8765,
                     except Exception as exc:
                         log.warning("历史回填分块失败: %s", exc)
                     finally: state["backfill_running"] = False
-                await asyncio.sleep(2)
+                await asyncio.sleep(0.5)
 
     async def media_loop():
         while not stop_event.is_set():
             state["media_worker_running"] = True
             try:
                 async with media_gate:
-                    count = await asyncio.to_thread(download_pending, 1)
+                    count = await asyncio.to_thread(download_pending, 24)
             except Exception: log.exception("媒体工作线程失败"); count = 0
             state["media_worker_running"] = False
-            try: await asyncio.wait_for(stop_event.wait(), timeout=1 if count else 15)
+            try: await asyncio.wait_for(stop_event.wait(), timeout=0.05 if count else 15)
             except asyncio.TimeoutError: pass
 
     async def avatar_loop():
         await asyncio.to_thread(db.seed_avatar_cache)
         while not stop_event.is_set():
             state["avatar_worker_running"] = True
-            try: count = await asyncio.to_thread(process_pending_avatars, 8, False)
+            try: count = await asyncio.to_thread(process_pending_avatars, 32, False)
             except Exception: log.exception("头像工作线程失败"); count = 0
             state["avatar_worker_running"] = False
-            try: await asyncio.wait_for(stop_event.wait(), timeout=1 if count else 20)
+            try: await asyncio.wait_for(stop_event.wait(), timeout=0.1 if count else 20)
             except asyncio.TimeoutError: pass
 
     async def maintenance_loop():
-        try: await asyncio.to_thread(auth.migrate_legacy_cookie)
-        except Exception: log.warning("Cookie 钥匙串迁移失败", exc_info=True)
-        try: await asyncio.to_thread(db.rebuild_search_index)
-        except Exception: log.warning("搜索索引构建失败", exc_info=True)
+        # Let the first scheduled crawl commit before an upgrade takes SQLite's write lock.
+        for _ in range(30):
+            if state["last_cycle_at"]:
+                break
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=2)
+                return
+            except asyncio.TimeoutError:
+                pass
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=180)
+            return
+        except asyncio.TimeoutError:
+            pass
+        while login_task and not login_task.done():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=2)
+                return
+            except asyncio.TimeoutError:
+                pass
+        for label, fn in (
+            ("Cookie 钥匙串迁移", auth.migrate_legacy_cookie),
+            ("搜索索引构建", db.rebuild_search_index),
+            ("发送者聚合表构建", db.rebuild_senders_table),
+            ("小时统计表构建", db.rebuild_stats_hourly),
+            ("二元搜索索引构建", db.rebuild_bigram_index),
+            ("过期任务清理", db.prune_old_jobs),
+            ("SQLite 查询计划优化", db.optimize_query_plans),
+        ):
+            if stop_event.is_set():
+                return
+            try:
+                await asyncio.to_thread(fn)
+            except Exception:
+                log.warning("%s失败", label, exc_info=True)
+        # Incrementally compress legacy raw_json rows into message_raw in small chunks.
+        while not stop_event.is_set():
+            try:
+                moved = await asyncio.to_thread(db.migrate_raw_json_chunk, 2000)
+            except Exception:
+                log.warning("raw_json 冷热压缩迁移失败", exc_info=True)
+                break
+            if moved <= 0:
+                break
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=0.2)
+            except asyncio.TimeoutError:
+                pass
 
     async def media_cleanup_loop():
         while not stop_event.is_set():
@@ -607,7 +665,7 @@ async def run_server(db_path: str, host: str = "127.0.0.1", port: int = 8765,
     server = uvicorn.Server(config)
     workers = [asyncio.create_task(task()) for task in (
         scheduler_loop, crawl_loop, backfill_loop, media_loop, avatar_loop,
-        maintenance_loop, media_cleanup_loop, heartbeat_loop
+        maintenance_loop, media_cleanup_loop, heartbeat_loop, proactive_renewal_loop
     )]
     watchdog = threading.Thread(target=watchdog_loop, name="weibochat-watchdog", daemon=True)
     watchdog.start()

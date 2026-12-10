@@ -224,19 +224,22 @@ def create_app(db_path: str, state: dict[str, Any], hub: EventHub | None = None,
     @app.post("/api/watched-users", status_code=201)
     async def add_watched_user(payload: WatchedUserInput):
         await asyncio.to_thread(db.add_watched_user, payload.uid, payload.name)
-        latest = db.search_senders(str(payload.uid), 1)
-        if latest:
+        def _sync_avatar():
             row = db.get_conn().execute("""
                 SELECT sender_avatar,sender_name FROM messages WHERE sender_id=? AND sender_avatar!=''
                 ORDER BY created_at DESC,id DESC LIMIT 1
             """, (payload.uid,)).fetchone()
-            if row: db.upsert_avatar("user", payload.uid, row[0], payload.name or row[1])
-        try:
-            from .exporter import export_user
-            root = Path(__file__).resolve().parent.parent / "exports" / "users"
-            await asyncio.to_thread(export_user, payload.uid, root)
-        except Exception:
-            pass
+            if row:
+                db.upsert_avatar("user", payload.uid, row[0], payload.name or row[1])
+        await asyncio.to_thread(_sync_avatar)
+        async def _export_bg():
+            try:
+                from .exporter import export_user
+                root = Path(__file__).resolve().parent.parent / "exports" / "users"
+                await asyncio.to_thread(export_user, payload.uid, root)
+            except Exception:
+                pass
+        asyncio.create_task(_export_bg())
         await hub.publish({"type": "watched_users_updated", "uid": payload.uid,
                            "at": int(time.time() * 1000)})
         return {"ok": True, "uid": payload.uid}
@@ -281,18 +284,12 @@ def create_app(db_path: str, state: dict[str, Any], hub: EventHub | None = None,
         if cached and time.monotonic() - cached[0] < 60:
             return cached[1]
         result = db.get_stats(days, gid)
-        root = Path(db_path).resolve().parent
-        media_root = Path(__file__).resolve().parent.parent / "media"
-        avatar_root = media_root / "avatars"
-        def tree_size(path: Path) -> int:
-            try:
-                if path.is_file(): return path.stat().st_size
-                return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
-            except OSError: return 0
-        result["storage"] = {"database": tree_size(Path(db_path)),
-                             "media": tree_size(media_root), "avatars": tree_size(avatar_root)}
+        result["storage"] = db.get_storage_stats(db_path)
         result["service"] = state
-        stats_cache.clear(); stats_cache[cache_key] = (time.monotonic(), result)
+        if len(stats_cache) >= 32:
+            oldest_key = min(stats_cache, key=lambda k: stats_cache[k][0])
+            stats_cache.pop(oldest_key, None)
+        stats_cache[cache_key] = (time.monotonic(), result)
         return result
 
     @app.get("/api/alerts")
@@ -307,6 +304,9 @@ def create_app(db_path: str, state: dict[str, Any], hub: EventHub | None = None,
             "cookie_updated_at": int(db.get_config("cookie_updated_at", "0") or 0),
             "cookie_source": db.get_config("cookie_source", "manual"),
             "cookie_storage": db.get_config("cookie_storage", "database"),
+            "native_login_configured": bool(db.get_config("weibo_webview_store", "")),
+            "cookie_renewal_status": db.get_config("cookie_renewal_status", "idle"),
+            "cookie_renewed_at": int(db.get_config("cookie_renewed_at", "0") or 0),
             "chrome_profile": db.get_config("chrome_profile", "Default"),
             "backfill_paused": db.get_config("backfill_paused", "1") == "1",
             "cookie_hint": "已配置" if cookie else "尚未配置",
@@ -341,7 +341,11 @@ def create_app(db_path: str, state: dict[str, Any], hub: EventHub | None = None,
             cookie = normalize_cookie_input(payload.value)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        meta = await asyncio.to_thread(auth.store_cookie, cookie, "manual")
+        try:
+            meta = await asyncio.to_thread(auth.accept_cookie, cookie, "manual")
+        except auth.AuthError as exc:
+            status = 503 if isinstance(exc, auth.AuthUnavailableError) else 400
+            raise HTTPException(status, str(exc)) from exc
         updated_at = int(meta["updated_at"])
         state["last_cycle_error"] = ""
         await hub.publish({"type": "cookie_updated", "at": updated_at})
@@ -350,7 +354,7 @@ def create_app(db_path: str, state: dict[str, Any], hub: EventHub | None = None,
 
     @app.post("/api/actions/validate-cookie")
     async def validate_cookie():
-        if not auth.get_cookie():
+        if not await asyncio.to_thread(auth.get_cookie):
             raise HTTPException(400, "尚未配置 Cookie")
         try:
             if actions.get("validate_cookie"):
@@ -365,7 +369,7 @@ def create_app(db_path: str, state: dict[str, Any], hub: EventHub | None = None,
 
     @app.post("/api/actions/sync-groups")
     async def sync_groups_now():
-        if not auth.get_cookie():
+        if not await asyncio.to_thread(auth.get_cookie):
             raise HTTPException(400, "尚未配置 Cookie")
         try:
             if actions.get("sync_groups"):
@@ -382,7 +386,7 @@ def create_app(db_path: str, state: dict[str, Any], hub: EventHub | None = None,
 
     @app.post("/api/actions/crawl-now", status_code=202)
     async def crawl_now():
-        if not auth.get_cookie():
+        if not await asyncio.to_thread(auth.get_cookie):
             raise HTTPException(400, "尚未配置 Cookie")
         if not db.get_target_gids() and not db.all_groups_enabled():
             raise HTTPException(400, "请先勾选至少一个目标群")
@@ -430,7 +434,7 @@ def create_app(db_path: str, state: dict[str, Any], hub: EventHub | None = None,
         try:
             result = await action(payload.profile)
             return {"ok": True, **result,
-                    "message": f"已从 Chrome 自动更新 Cookie，并验证 {result['validation']['group_count']} 个群聊"}
+                    "message": "已验证 Chrome 登录态和微博账号，Cookie 已更新"}
         except Exception as exc: raise HTTPException(400, str(exc)) from exc
 
     @app.post("/api/auth/login", status_code=202)

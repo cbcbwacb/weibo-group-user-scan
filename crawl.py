@@ -11,7 +11,7 @@
     python crawl.py --set-cookie 'SUB=xxx; SUBP=yyy'   # 首次设置 cookie
     python crawl.py --probe-boundary                    # 盲测所有群最早边界
     python crawl.py --probe-boundary --gid GROUP_ID  # 只测指定群
-    python crawl.py --renew-cookie                     # 打开浏览器扫码续期 cookie
+    python crawl.py --renew-cookie                     # 打开 macOS 微博原生窗口扫码
     python crawl.py --check-playwright                 # 检查 Playwright 环境就绪
 """
 from __future__ import annotations
@@ -20,7 +20,6 @@ import sys
 import argparse
 import logging
 import os
-import time
 import subprocess
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -89,117 +88,10 @@ def _notify_weixin(msg: str, log: logging.Logger):
 
 
 def _renew_cookie(db_path: str, log: logging.Logger):
-    """用 Playwright 打开 api.weibo.com/chat → 截图发微信 → 等你扫码 → 存 cookie"""
-    if not _check_playwright(log):
-        log.error("请先解决以上问题后重试: uv run python crawl.py --renew-cookie")
-        sys.exit(1)
-
-    from playwright.sync_api import sync_playwright  # noqa: F811
-
-    qrcode_path = "/tmp/weibo_chat_qrcode.png"
-
-    with sync_playwright() as pw:
-        # 启动浏览器（无头模式截图二维码）
-        browser = pw.chromium.launch(
-            headless=True,
-            args=["--no-sandbox", "--disable-setuid-sandbox"],
-        )
-        try:
-            ctx = browser.new_context(
-                user_agent=(
-                    "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 "
-                    "(KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
-                ),
-                viewport={"width": 1280, "height": 720},
-                locale="zh-CN",
-            )
-            page = ctx.new_page()
-
-            log.info("打开 api.weibo.com/chat ...")
-            page.goto("https://api.weibo.com/chat", wait_until="domcontentloaded", timeout=30000)
-            time.sleep(3)
-
-            # 判断是否已登录（用 JS 读 location.href，page.url 检测不到 hash 路由）
-            current_href = page.evaluate("window.location.href")
-            log.info("当前 URL: %s", current_href)
-
-            if "#/chat" in current_href:
-                log.info("已有有效 cookie，直接提取")
-            else:
-                # 截图发微信
-                page.screenshot(path=qrcode_path)
-                log.info("二维码已截图 -> /tmp/weibo_chat_qrcode.png")
-                _notify_weixin(
-                    "📱 请用微博 APP 扫码登录\nMEDIA:" + qrcode_path,
-                    log,
-                )
-                log.info("等待扫码...")
-
-                for i in range(120):
-                    time.sleep(1)
-                    try:
-                        current = page.evaluate("window.location.href")
-                        if current != current_href:
-                            log.info("检测到页面跳转: %s → %s", current_href, current)
-                            _notify_weixin("🔍 检测到扫码登录，正在处理...", log)
-                            try:
-                                page.wait_for_load_state("networkidle", timeout=15000)
-                            except Exception:
-                                pass
-                            time.sleep(3)
-                            break
-                    except Exception:
-                        break
-                else:
-                    log.error("扫码超时（120 秒），最终 URL: %s", page.url)
-                    _notify_weixin("⏰ 扫码超时（120s）或者失败，如需重新登录请告诉我", log)
-                    sys.exit(1)
-
-            # 只拿 .weibo.com 域名的 cookie，直接存
-            raw_cookies = ctx.cookies()
-            deduped: dict[str, str] = {}
-            for c in raw_cookies:
-                domain = c.get("domain", "")
-                if not domain.endswith(".weibo.com") and domain != "weibo.com":
-                    continue
-                deduped[c["name"]] = c["value"]
-
-            cookie_str = "; ".join(f"{k}={v}" for k, v in sorted(deduped.items()))
-        finally:
-            browser.close()
-
-    # 存入数据库
-    from weibo_im.db import set_db_path, init_db, set_cookie
-    set_db_path(db_path)
-    init_db()
-    set_cookie(cookie_str)
-    log.info("Cookie 已存入数据库")
-    _notify_weixin("✅ 已登录，Cookie 已存入", log)
-
-    # 验证爬取
-    log.info("验证新 cookie ...")
-    crawler = Crawler(db_path)
-    groups = crawler.sync_groups()
-    log.info("验证通过: 群列表 %d 个群", len(groups))
-    _notify_weixin(f"💬 成功获取到微博聊天信息，可进行查阅", log)
-
-    # 恢复定时任务 — 从 config 表读取 job_id
-    try:
-        from weibo_im.db import get_config
-        JOB_ID = get_config("cron_job_id", "")
-        if JOB_ID:
-            r = subprocess.run(
-                ["hermes", "cron", "resume", JOB_ID],
-                capture_output=True, text=True, timeout=30,
-            )
-            if r.returncode == 0:
-                log.info("定时任务已恢复")
-            else:
-                log.warning("恢复定时任务失败: %s", r.stderr.strip())
-        else:
-            log.info("未配置定时任务 ID，跳过恢复（可用 `hermes cron list` 查看后设置）")
-    except Exception as e:
-        log.warning("恢复定时任务异常: %s", e)
+    from weibo_im import auth, db
+    db.set_db_path(db_path)
+    auth.native_login(True)
+    log.info("微博登录验证成功，登录态已保存")
 
 
 def main():
@@ -256,8 +148,8 @@ def main():
     parser.add_argument("--download-fid", default="", help="下载指定 fid 的媒体文件")
     parser.add_argument("--since", default="", help="回填起始日期（如 2026-01-01）或时间戳(ms)，0=全部历史")
     parser.add_argument("--group-only", action="store_true", help="只刷新群列表，不爬消息")
-    parser.add_argument("--set-cookie", default="", help="设置 cookie 到数据库后退出")
-    parser.add_argument("--renew-cookie", action="store_true", help="打开浏览器扫码续期 cookie")
+    parser.add_argument("--set-cookie", default="", help="验证并保存微博 Cookie 后退出")
+    parser.add_argument("--renew-cookie", action="store_true", help="打开微博应用内窗口扫码登录")
     parser.add_argument("--check-playwright", action="store_true",
                         help="检查 Playwright + Chromium 环境是否就绪（部署前验证）")
     parser.add_argument("--probe-boundary", action="store_true",
@@ -366,7 +258,7 @@ def main():
             db.reset_failed_media()
         total = 0
         while True:
-            count = download_pending(limit=10)
+            count = download_pending(limit=24)
             if not count: break
             total += count
         print(f"已处理 {total} 个媒体文件"); return
@@ -396,10 +288,10 @@ def main():
         ok = _check_playwright(log)
         sys.exit(0 if ok else 1)
 
-    # --set-cookie: 写入 DB 后直接退出
     if args.set_cookie:
-        db.set_cookie(args.set_cookie)
-        log.info("Cookie 已存入数据库")
+        from weibo_im import auth
+        auth.accept_cookie(args.set_cookie)
+        log.info("微博账号和登录态已验证，Cookie 已保存")
         return
 
     # --set-cron-id: 保存 cron job ID

@@ -4,11 +4,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
+import zlib
 from calendar import monthrange
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -19,8 +21,10 @@ log = logging.getLogger("weibo_im.db")
 _local = threading.local()
 _write_lock = threading.RLock()
 _DB_PATH: str | None = None
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 LOCAL_MEDIA_TYPES = (1, 10, 13)
+CST = timezone(timedelta(hours=8))
+_BIGRAM_SPLIT_RE = re.compile(r"\s+")
 
 
 def media_retention_cutoff_ms(now: datetime | None = None) -> int:
@@ -64,6 +68,8 @@ def get_conn() -> sqlite3.Connection:
         conn = sqlite3.connect(_DB_PATH, timeout=30, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=30000")
         # Connections are thread-local, so this budget is per web/worker
@@ -301,30 +307,20 @@ def init_db():
             ON alert_events(status, created_at) WHERE status='pending';
         CREATE INDEX IF NOT EXISTS idx_message_media_status
             ON message_media(status, created_at);
+        CREATE INDEX IF NOT EXISTS idx_message_media_fid
+            ON message_media(fid);
+        CREATE INDEX IF NOT EXISTS idx_messages_files_time
+            ON messages(created_at DESC, mid DESC) WHERE media_type=5;
         CREATE INDEX IF NOT EXISTS idx_media_files_status ON media_files(status);
         CREATE INDEX IF NOT EXISTS idx_jobs_status_priority
             ON jobs(status, priority DESC, created_at);
         CREATE INDEX IF NOT EXISTS idx_avatar_status_retry
             ON avatar_cache(status, next_retry_at, updated_at);
         CREATE INDEX IF NOT EXISTS idx_crawl_runs_started ON crawl_runs(started_at DESC);
-        CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-            text, sender_name, group_name,
-            content='messages', content_rowid='id', tokenize='unicode61'
-        );
-        CREATE TRIGGER IF NOT EXISTS msg_ai AFTER INSERT ON messages BEGIN
-            INSERT INTO messages_fts(rowid, text, sender_name, group_name)
-            VALUES (new.id, new.text, new.sender_name, new.group_name);
-        END;
-        CREATE TRIGGER IF NOT EXISTS msg_ad AFTER DELETE ON messages BEGIN
-            INSERT INTO messages_fts(messages_fts, rowid, text, sender_name, group_name)
-            VALUES ('delete', old.id, old.text, old.sender_name, old.group_name);
-        END;
-        CREATE TRIGGER IF NOT EXISTS msg_au AFTER UPDATE ON messages BEGIN
-            INSERT INTO messages_fts(messages_fts, rowid, text, sender_name, group_name)
-            VALUES ('delete', old.id, old.text, old.sender_name, old.group_name);
-            INSERT INTO messages_fts(rowid, text, sender_name, group_name)
-            VALUES (new.id, new.text, new.sender_name, new.group_name);
-        END;
+        DROP TRIGGER IF EXISTS msg_ai;
+        DROP TRIGGER IF EXISTS msg_ad;
+        DROP TRIGGER IF EXISTS msg_au;
+        DROP TABLE IF EXISTS messages_fts;
         CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts_v2 USING fts5(
             text, sender_name, content='messages', content_rowid='id', tokenize='trigram'
         );
@@ -342,6 +338,34 @@ def init_db():
             INSERT INTO messages_fts_v2(rowid, text, sender_name)
             VALUES (new.id, new.text, new.sender_name);
         END;
+        CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts_bigram USING fts5(
+            bigrams, content='', detail='none', tokenize='unicode61'
+        );
+        CREATE TABLE IF NOT EXISTS message_raw (
+            message_id INTEGER PRIMARY KEY,
+            raw_zlib BLOB NOT NULL,
+            FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS senders (
+            uid INTEGER PRIMARY KEY,
+            name TEXT NOT NULL DEFAULT '',
+            avatar TEXT NOT NULL DEFAULT '',
+            message_count INTEGER NOT NULL DEFAULT 0,
+            last_message_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_senders_last_time
+            ON senders(last_message_at DESC);
+        CREATE TABLE IF NOT EXISTS stats_hourly (
+            gid INTEGER NOT NULL,
+            day TEXT NOT NULL,
+            weekday INTEGER NOT NULL,
+            hour INTEGER NOT NULL,
+            msg_type_name TEXT NOT NULL DEFAULT '',
+            msg_count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(gid, day, weekday, hour, msg_type_name)
+        );
+        CREATE INDEX IF NOT EXISTS idx_stats_hourly_day_gid
+            ON stats_hourly(day, gid);
         CREATE TABLE IF NOT EXISTS message_search_short (
             message_id INTEGER PRIMARY KEY,
             text TEXT NOT NULL DEFAULT '',
@@ -413,8 +437,18 @@ def init_db():
             INSERT INTO config(key,value,updated_at) VALUES('group_stats_ready','1',?)
             ON CONFLICT(key) DO UPDATE SET value='1',updated_at=excluded.updated_at
         """, (now,))
-    conn.execute("PRAGMA optimize")
+    has_messages = conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is not None
+    if not has_messages:
+        for ready_key in ("senders_ready", "stats_hourly_ready", "search_bigram_ready", "search_v2_ready"):
+            conn.execute("""
+                INSERT INTO config(key,value,updated_at) VALUES(?,'1',?)
+                ON CONFLICT(key) DO UPDATE SET value='1',updated_at=excluded.updated_at
+            """, (ready_key, now))
     conn.commit()
+
+
+def optimize_query_plans():
+    get_conn().execute("PRAGMA optimize")
 
 
 def get_config(key: str, default: str = "") -> str:
@@ -555,6 +589,41 @@ def update_avatar_status(entity_type: str, entity_id: int, *, status: str,
     conn.commit()
 
 
+def update_avatar_status_batch(updates: list[dict]):
+    """Persist a batch of avatar download results in a single transaction."""
+    if not updates:
+        return
+    conn = get_conn(); now = int(time.time() * 1000)
+    with _write_lock:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for u in updates:
+                entity_type = u["entity_type"]; entity_id = int(u["entity_id"])
+                status = u["status"]
+                local_path = u.get("local_path", ""); content_type = u.get("content_type", "")
+                etag = u.get("etag", ""); file_size = int(u.get("file_size", 0) or 0)
+                error = str(u.get("error", ""))[:1000]
+                row = conn.execute(
+                    "SELECT retry_count FROM avatar_cache WHERE entity_type=? AND entity_id=?",
+                    (entity_type, entity_id),
+                ).fetchone()
+                retries = int(row[0] or 0) + (1 if status == "failed" else 0) if row else 0
+                next_retry = now + min(24 * 3600_000, (2 ** min(retries, 10)) * 60_000) if status == "failed" else 0
+                conn.execute("""
+                    UPDATE avatar_cache SET status=?,local_path=CASE WHEN ?!='' THEN ? ELSE local_path END,
+                      content_type=CASE WHEN ?!='' THEN ? ELSE content_type END,
+                      etag=CASE WHEN ?!='' THEN ? ELSE etag END,file_size=CASE WHEN ?>0 THEN ? ELSE file_size END,
+                      retry_count=?,last_error=?,downloaded_at=CASE WHEN ?='done' THEN ? ELSE downloaded_at END,
+                      next_retry_at=?,updated_at=? WHERE entity_type=? AND entity_id=?
+                """, (status, local_path, local_path, content_type, content_type, etag, etag,
+                      file_size, file_size, retries, error, status, now, next_retry, now,
+                      entity_type, entity_id))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+
 def reset_failed_avatars() -> int:
     cur = get_conn().execute(
         "UPDATE avatar_cache SET status='pending',next_retry_at=0,last_error='' WHERE status='failed'"
@@ -689,12 +758,29 @@ def list_watched_users(include_disabled: bool = False) -> list[dict]:
 
 
 def search_senders(query: str = "", limit: int = 30) -> list[dict]:
+    lim = max(1, min(limit, 100))
+    q = query.strip()
+    if get_config("senders_ready", "0") == "1":
+        if q:
+            like = f"%{q}%"
+            rows = get_conn().execute("""
+                SELECT uid,name,message_count,last_message_at
+                FROM senders WHERE uid>0 AND (name LIKE ? OR CAST(uid AS TEXT) LIKE ?)
+                ORDER BY last_message_at DESC LIMIT ?
+            """, (like, like, lim)).fetchall()
+        else:
+            rows = get_conn().execute("""
+                SELECT uid,name,message_count,last_message_at
+                FROM senders WHERE uid>0
+                ORDER BY last_message_at DESC LIMIT ?
+            """, (lim,)).fetchall()
+        return [dict(r) for r in rows]
     where = ["sender_id>0"]
     vals: list[Any] = []
-    if query.strip():
+    if q:
         where.append("(sender_name LIKE ? OR CAST(sender_id AS TEXT) LIKE ?)")
-        like = f"%{query.strip()}%"; vals.extend([like, like])
-    vals.append(max(1, min(limit, 100)))
+        like = f"%{q}%"; vals.extend([like, like])
+    vals.append(lim)
     rows = get_conn().execute(f"""
         SELECT sender_id uid,MAX(sender_name) name,COUNT(*) message_count,
                MAX(created_at) last_message_at
@@ -722,62 +808,242 @@ def _archive_watched(conn: sqlite3.Connection, message_id: int, sender_id: int,
     """, (message_id, now, sender_id))
 
 
-def save_message(msg: dict) -> bool:
-    conn = get_conn(); now = int(time.time() * 1000)
+def _extract_bigrams(text: str, sender_name: str = "") -> str:
+    """Return space-separated unique 2-character tokens for fast 2-char FTS5 lookup."""
+    tokens: set[str] = set()
+    for part in (text, sender_name):
+        if not part:
+            continue
+        for seg in _BIGRAM_SPLIT_RE.split(part.lower()):
+            n = len(seg)
+            if n >= 2:
+                for i in range(n - 1):
+                    tokens.add(seg[i:i + 2])
+    return " ".join(tokens)
+
+
+def _stats_bucket(created_at: int) -> tuple[str, int, int]:
+    """Return (YYYY-MM-DD, sqlite_weekday 0=Sun..6=Sat, hour 0..23) in Asia/Shanghai."""
+    dt = datetime.fromtimestamp(created_at / 1000, tz=CST)
+    # Python weekday(): Mon=0..Sun=6; SQLite strftime('%w'): Sun=0..Sat=6
+    return dt.strftime("%Y-%m-%d"), (dt.weekday() + 1) % 7, dt.hour
+
+
+def _upsert_avatars_in_tx(conn: sqlite3.Connection, avatars: dict[tuple[str, int], tuple[str, str]], now: int):
+    for (entity_type, entity_id), (source_url, display_name) in avatars.items():
+        if entity_type not in ("group", "user") or entity_id <= 0:
+            continue
+        canonical = normalize_avatar_url(source_url)
+        if not canonical:
+            continue
+        conn.execute("""
+            INSERT INTO avatar_cache(entity_type,entity_id,display_name,source_url,canonical_url,
+              status,created_at,updated_at)
+            VALUES(?,?,?,?,?,'pending',?,?)
+            ON CONFLICT(entity_type,entity_id) DO UPDATE SET
+              display_name=CASE WHEN excluded.display_name!='' THEN excluded.display_name ELSE avatar_cache.display_name END,
+              source_url=excluded.source_url,
+              canonical_url=excluded.canonical_url,
+              status=CASE WHEN avatar_cache.canonical_url!=excluded.canonical_url OR avatar_cache.local_path=''
+                          THEN 'pending' ELSE avatar_cache.status END,
+              retry_count=CASE WHEN avatar_cache.canonical_url!=excluded.canonical_url THEN 0 ELSE avatar_cache.retry_count END,
+              last_error=CASE WHEN avatar_cache.canonical_url!=excluded.canonical_url THEN '' ELSE avatar_cache.last_error END,
+              next_retry_at=CASE WHEN avatar_cache.canonical_url!=excluded.canonical_url THEN 0 ELSE avatar_cache.next_retry_at END,
+              updated_at=excluded.updated_at
+        """, (entity_type, entity_id, display_name, source_url, canonical, now, now))
+
+
+def save_messages_batch(msgs: list[dict], *, queue_media_files: bool = False) -> dict:
+    """Persist a page/batch of messages, attachments, stats, senders, and avatars in ONE transaction."""
+    if not msgs:
+        return {"inserted": 0, "media_queued": 0, "watched_uids": set()}
+    conn = get_conn()
+    now = int(time.time() * 1000)
+    retention_cutoff = media_retention_cutoff_ms()
+    inserted_count = 0
+    media_queued = 0
+    watched_hit: set[int] = set()
+
     with _write_lock:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            cur = conn.execute("""
-        INSERT OR IGNORE INTO messages(
-            mid,gid,msg_type,msg_type_name,media_type,sender_id,sender_name,sender_avatar,
-            text,fid,media_orig_url,media_local_path,url_objects,pic_infos,template,
-            template_data,recall_mids,recall_by,attitude_data,faith_status,faith_icon,
-            group_name,annotations,created_at,saved_at,raw_json)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            """, (
-        str(msg["mid"]), int(msg.get("gid", 0)), int(msg.get("msg_type", 321)),
-        msg.get("msg_type_name", ""), int(msg.get("media_type", 0)),
-        int(msg.get("sender_id", 0)), msg.get("sender_name", ""),
-        msg.get("sender_avatar", ""), msg.get("text", ""), msg.get("fid", ""),
-        msg.get("media_orig_url", ""), msg.get("media_local_path", ""),
-        msg.get("url_objects", "[]"), msg.get("pic_infos", "[]"),
-        msg.get("template", ""), msg.get("template_data", "{}"),
-        msg.get("recall_mids", "[]"), msg.get("recall_by", ""),
-        msg.get("attitude_data", "{}"), int(msg.get("faith_status", 0)),
-        msg.get("faith_icon", ""), msg.get("group_name", ""),
-        msg.get("annotations", "{}"), int(msg.get("created_at", 0)), now,
-        msg.get("raw_json", ""),
-            ))
-            inserted = cur.rowcount > 0
-            if inserted:
+            watched_uids = {
+                int(r[0]) for r in conn.execute("SELECT uid FROM watched_users WHERE enabled=1")
+            }
+            bigram_ready = conn.execute(
+                "SELECT value FROM config WHERE key='search_bigram_ready'"
+            ).fetchone()
+            update_bigram = bool(bigram_ready and bigram_ready[0] == "1")
+            senders_ready_row = conn.execute(
+                "SELECT value FROM config WHERE key='senders_ready'"
+            ).fetchone()
+            update_senders = bool(senders_ready_row and senders_ready_row[0] == "1")
+            stats_ready_row = conn.execute(
+                "SELECT value FROM config WHERE key='stats_hourly_ready'"
+            ).fetchone()
+            update_stats = bool(stats_ready_row and stats_ready_row[0] == "1")
+
+            group_deltas: dict[int, list[int]] = {}
+            sender_deltas: dict[int, list[Any]] = {}
+            stats_deltas: dict[tuple[int, str, int, int, str], int] = {}
+            avatars_to_upsert: dict[tuple[str, int], tuple[str, str]] = {}
+            media_rows: list[tuple] = []
+            media_file_rows: list[tuple] = []
+            raw_rows: list[tuple] = []
+            bigram_rows: list[tuple] = []
+
+            for msg in msgs:
+                raw_json_text = msg.get("raw_json", "") or ""
+                gid = int(msg.get("gid", 0))
+                sender_id = int(msg.get("sender_id", 0))
+                sender_name = msg.get("sender_name", "") or ""
+                sender_avatar = msg.get("sender_avatar", "") or ""
+                created_at = int(msg.get("created_at", 0))
+                msg_type_str = msg.get("msg_type_name", "") or ""
+                text = msg.get("text", "") or ""
+                mid = str(msg["mid"])
+
+                cur = conn.execute("""
+                    INSERT OR IGNORE INTO messages(
+                        mid,gid,msg_type,msg_type_name,media_type,sender_id,sender_name,sender_avatar,
+                        text,fid,media_orig_url,media_local_path,url_objects,pic_infos,template,
+                        template_data,recall_mids,recall_by,attitude_data,faith_status,faith_icon,
+                        group_name,annotations,created_at,saved_at,raw_json)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """, (
+                    mid, gid, int(msg.get("msg_type", 321)),
+                    msg_type_str, int(msg.get("media_type", 0)),
+                    sender_id, sender_name, sender_avatar, text, msg.get("fid", ""),
+                    msg.get("media_orig_url", ""), msg.get("media_local_path", ""),
+                    msg.get("url_objects", "[]"), msg.get("pic_infos", "[]"),
+                    msg.get("template", ""), msg.get("template_data", "{}"),
+                    msg.get("recall_mids", "[]"), msg.get("recall_by", ""),
+                    msg.get("attitude_data", "{}"), int(msg.get("faith_status", 0)),
+                    msg.get("faith_icon", ""), msg.get("group_name", ""),
+                    msg.get("annotations", "{}"), created_at, now, "",
+                ))
+                if cur.rowcount <= 0:
+                    continue
+
+                inserted_count += 1
                 message_id = int(cur.lastrowid)
-                conn.execute("""
-                    UPDATE groups SET message_count=message_count+1,
-                      last_message_at=MAX(last_message_at,?) WHERE gid=?
-                """, (int(msg.get("created_at", 0)), int(msg.get("gid", 0))))
-                _archive_watched(conn, message_id, int(msg.get("sender_id", 0)),
-                                 msg.get("sender_name", ""), msg.get("sender_avatar", ""), now)
+
+                if raw_json_text:
+                    raw_rows.append((message_id, zlib.compress(raw_json_text.encode("utf-8"), 6)))
+
+                if update_bigram:
+                    bg = _extract_bigrams(text, sender_name)
+                    if bg:
+                        bigram_rows.append((message_id, bg))
+
+                gd = group_deltas.get(gid)
+                if gd is None:
+                    group_deltas[gid] = [1, created_at]
+                else:
+                    gd[0] += 1
+                    if created_at > gd[1]:
+                        gd[1] = created_at
+
+                if update_senders and sender_id > 0:
+                    sd = sender_deltas.get(sender_id)
+                    if sd is None:
+                        sender_deltas[sender_id] = [sender_name, sender_avatar, 1, created_at]
+                    else:
+                        sd[2] += 1
+                        if created_at >= sd[3]:
+                            sd[3] = created_at
+                            if sender_name:
+                                sd[0] = sender_name
+                            if sender_avatar:
+                                sd[1] = sender_avatar
+
+                if update_stats:
+                    day, wd, hr = _stats_bucket(created_at)
+                    bucket_key = (gid, day, wd, hr, msg_type_str or "其他")
+                    stats_deltas[bucket_key] = stats_deltas.get(bucket_key, 0) + 1
+
+                if sender_id in watched_uids:
+                    watched_hit.add(sender_id)
+                    _archive_watched(conn, message_id, sender_id, sender_name, sender_avatar, now)
+
+                if sender_id > 0 and sender_avatar:
+                    avatars_to_upsert[("user", sender_id)] = (sender_avatar, sender_name)
+
                 for item in msg.get("attachments", []):
                     item_type = int(item.get("media_type", 0))
-                    keep_local = not (
-                        item_type in LOCAL_MEDIA_TYPES
-                        and int(msg.get("created_at", 0)) < media_retention_cutoff_ms()
-                    )
-                    conn.execute("""
-                INSERT OR IGNORE INTO message_media(
-                    message_id,fid,media_type,kind,orig_url,status,created_at)
-                VALUES(?,?,?,?,?,?,?)
-                    """, (message_id, str(item.get("fid", "")), item_type,
-                          item.get("kind", "unknown"), item.get("url", ""),
-                          "remote" if item_type == 14 or not keep_local else "pending", now))
+                    fid = str(item.get("fid", ""))
+                    url = item.get("url", "") or ""
+                    keep_local = not (item_type in LOCAL_MEDIA_TYPES and created_at < retention_cutoff)
+                    status = "remote" if item_type == 14 or not keep_local else "pending"
+                    media_rows.append((
+                        message_id, fid, item_type,
+                        item.get("kind", "unknown"), url, status, now,
+                    ))
+                    if queue_media_files and fid and url:
+                        mf_status = "remote" if (item_type in LOCAL_MEDIA_TYPES and created_at < retention_cutoff) else "pending"
+                        media_file_rows.append((fid, gid, mid, item_type, url, mf_status, now))
+
+            if raw_rows:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO message_raw(message_id,raw_zlib) VALUES(?,?)",
+                    raw_rows,
+                )
+            if bigram_rows:
+                conn.executemany(
+                    "INSERT INTO messages_fts_bigram(rowid,bigrams) VALUES(?,?)",
+                    bigram_rows,
+                )
+            if media_rows:
+                conn.executemany("""
+                    INSERT OR IGNORE INTO message_media(
+                        message_id,fid,media_type,kind,orig_url,status,created_at)
+                    VALUES(?,?,?,?,?,?,?)
+                """, media_rows)
+            if media_file_rows:
+                for row in media_file_rows:
+                    cur = conn.execute("""
+                        INSERT OR IGNORE INTO media_files(fid,gid,mid,media_type,orig_url,status,created_at)
+                        VALUES(?,?,?,?,?,?,?)
+                    """, row)
+                    if cur.rowcount > 0:
+                        media_queued += 1
+            for gid, (delta_cnt, max_ts) in group_deltas.items():
+                conn.execute("""
+                    UPDATE groups SET message_count=message_count+?,
+                      last_message_at=MAX(last_message_at,?) WHERE gid=?
+                """, (delta_cnt, max_ts, gid))
+            if sender_deltas:
+                conn.executemany("""
+                    INSERT INTO senders(uid,name,avatar,message_count,last_message_at)
+                    VALUES(?,?,?,?,?)
+                    ON CONFLICT(uid) DO UPDATE SET
+                      name=CASE WHEN excluded.last_message_at>=senders.last_message_at AND excluded.name!=''
+                                THEN excluded.name ELSE senders.name END,
+                      avatar=CASE WHEN excluded.last_message_at>=senders.last_message_at AND excluded.avatar!=''
+                                  THEN excluded.avatar ELSE senders.avatar END,
+                      message_count=senders.message_count+excluded.message_count,
+                      last_message_at=MAX(senders.last_message_at,excluded.last_message_at)
+                """, [(uid, d[0], d[1], d[2], d[3]) for uid, d in sender_deltas.items()])
+            if stats_deltas:
+                conn.executemany("""
+                    INSERT INTO stats_hourly(gid,day,weekday,hour,msg_type_name,msg_count)
+                    VALUES(?,?,?,?,?,?)
+                    ON CONFLICT(gid,day,weekday,hour,msg_type_name) DO UPDATE SET
+                      msg_count=stats_hourly.msg_count+excluded.msg_count
+                """, [(k[0], k[1], k[2], k[3], k[4], cnt) for k, cnt in stats_deltas.items()])
+            if avatars_to_upsert:
+                _upsert_avatars_in_tx(conn, avatars_to_upsert, now)
+
             conn.commit()
         except Exception:
             conn.rollback()
             raise
-    if inserted and int(msg.get("sender_id", 0)) > 0 and msg.get("sender_avatar"):
-        upsert_avatar("user", int(msg.get("sender_id", 0)), msg.get("sender_avatar", ""),
-                      msg.get("sender_name", ""))
-    return inserted
+
+    return {"inserted": inserted_count, "media_queued": media_queued, "watched_uids": watched_hit}
+
+
+def save_message(msg: dict) -> bool:
+    return save_messages_batch([msg], queue_media_files=False)["inserted"] > 0
 
 
 def save_media_file(fid: str, gid: int = 0, mid: str = "", media_type: int = 0,
@@ -806,13 +1072,42 @@ def update_media_file(fid: str, **kwargs):
 
 def update_media_status(fid: str, status: str, local_path: str = "",
                         file_size: int = 0, md5: str = ""):
-    update_media_file(fid, status=status, local_path=local_path, file_size=file_size,
-                      md5=md5, downloaded_at=int(time.time() * 1000))
-    get_conn().execute("""
-        UPDATE message_media SET status=?,local_path=?,file_size=?,md5=?,downloaded_at=?
-        WHERE fid=?
-    """, (status, local_path, file_size, md5, int(time.time() * 1000), fid))
-    get_conn().commit()
+    update_media_status_batch([{
+        "fid": fid, "status": status, "local_path": local_path,
+        "file_size": file_size, "md5": md5, "mid": "",
+    }])
+
+
+def update_media_status_batch(updates: list[dict]):
+    """Commit a batch of media download results in a single SQLite transaction."""
+    if not updates:
+        return
+    conn = get_conn(); now = int(time.time() * 1000)
+    with _write_lock:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for item in updates:
+                fid = item["fid"]; status = item["status"]
+                local_path = item.get("local_path", "")
+                file_size = int(item.get("file_size", 0) or 0)
+                md5 = item.get("md5", ""); mid = item.get("mid", "")
+                conn.execute("""
+                    UPDATE media_files SET status=?,local_path=?,file_size=?,md5=?,downloaded_at=?
+                    WHERE fid=?
+                """, (status, local_path, file_size, md5, now, fid))
+                conn.execute("""
+                    UPDATE message_media SET status=?,local_path=?,file_size=?,md5=?,downloaded_at=?
+                    WHERE fid=?
+                """, (status, local_path, file_size, md5, now, fid))
+                if status == "done" and mid and local_path:
+                    conn.execute(
+                        "UPDATE messages SET media_local_path=? WHERE mid=? AND media_local_path!=?",
+                        (local_path, mid, local_path),
+                    )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
 
 
 def update_message_media_local_path(mid: str, local_path: str):
@@ -906,15 +1201,21 @@ def get_pending_media(limit: int = 20, include_failed: bool = False,
 
 def get_expired_local_media(cutoff_ms: int) -> list[dict]:
     rows = get_conn().execute("""
+        WITH active_fids AS (
+            SELECT DISTINCT mm2.fid
+            FROM message_media mm2
+            JOIN messages m2 ON m2.id=mm2.message_id
+            WHERE mm2.fid!='' AND mm2.media_type IN (1,10,13) AND m2.created_at>=?
+        )
         SELECT mm.id,mm.fid,mm.local_path,mm.file_size,mm.media_type,
                m.mid,m.created_at message_time
-        FROM message_media mm JOIN messages m ON m.id=mm.message_id
-        WHERE mm.media_type IN (1,10,13) AND m.created_at<?
-          AND NOT EXISTS (
-            SELECT 1 FROM message_media newer_mm
-            JOIN messages newer_m ON newer_m.id=newer_mm.message_id
-            WHERE newer_mm.fid=mm.fid AND newer_mm.fid!='' AND newer_m.created_at>=?
-          )
+        FROM message_media mm
+        JOIN messages m ON m.id=mm.message_id
+        LEFT JOIN active_fids af ON af.fid=mm.fid
+        WHERE mm.media_type IN (1,10,13)
+          AND mm.status!='remote'
+          AND m.created_at<?
+          AND af.fid IS NULL
     """, (cutoff_ms, cutoff_ms)).fetchall()
     return [dict(row) for row in rows]
 
@@ -932,25 +1233,37 @@ def get_protected_local_media_paths(cutoff_ms: int) -> set[str]:
 def mark_media_remote(media_ids: list[int], fids: list[str], cutoff_ms: int):
     if not media_ids:
         return
-    conn = get_conn(); id_placeholders = ",".join("?" for _ in media_ids)
-    conn.execute(f"""
-        UPDATE message_media SET status='remote',local_path='',file_size=0,md5='',last_error=''
-        WHERE id IN ({id_placeholders})
-    """, media_ids)
-    clean_fids = sorted({fid for fid in fids if fid})
-    if clean_fids:
-        fid_placeholders = ",".join("?" for _ in clean_fids)
-        conn.execute(f"""
-            UPDATE media_files SET status='remote',local_path='',file_size=0,md5=''
-            WHERE fid IN ({fid_placeholders}) AND media_type IN (1,10,13)
-              AND NOT EXISTS (
-                SELECT 1 FROM messages m WHERE m.mid=media_files.mid AND m.created_at>=?
-              )
-        """, [*clean_fids, cutoff_ms])
-    conn.execute("""
-        UPDATE messages SET media_local_path=''
-        WHERE created_at<? AND media_type IN (1,10,13)
-    """, (cutoff_ms,))
+    conn = get_conn()
+    with _write_lock:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for start in range(0, len(media_ids), 500):
+                chunk = media_ids[start:start + 500]
+                id_placeholders = ",".join("?" for _ in chunk)
+                conn.execute(f"""
+                    UPDATE message_media SET status='remote',local_path='',file_size=0,md5='',last_error=''
+                    WHERE id IN ({id_placeholders}) AND status!='remote'
+                """, chunk)
+            clean_fids = sorted({fid for fid in fids if fid})
+            for start in range(0, len(clean_fids), 500):
+                chunk = clean_fids[start:start + 500]
+                fid_placeholders = ",".join("?" for _ in chunk)
+                conn.execute(f"""
+                    UPDATE media_files SET status='remote',local_path='',file_size=0,md5=''
+                    WHERE fid IN ({fid_placeholders}) AND media_type IN (1,10,13)
+                      AND status!='remote'
+                      AND NOT EXISTS (
+                        SELECT 1 FROM messages m WHERE m.mid=media_files.mid AND m.created_at>=?
+                      )
+                """, [*chunk, cutoff_ms])
+            conn.execute("""
+                UPDATE messages SET media_local_path=''
+                WHERE created_at<? AND media_type IN (1,10,13) AND media_local_path!=''
+            """, (cutoff_ms,))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
 
 
 def reset_failed_media() -> int:
@@ -980,14 +1293,17 @@ def _attach_media(items: list[dict]) -> list[dict]:
     if not items:
         return items
     ids = [int(item["id"]) for item in items]
-    placeholders = ",".join("?" for _ in ids)
-    media_rows = get_conn().execute(f"""
-        SELECT id,message_id,fid,media_type,kind,orig_url,local_path,status,file_size,last_error
-        FROM message_media WHERE message_id IN ({placeholders}) ORDER BY id
-    """, ids).fetchall()
     by_message: dict[int, list[dict]] = {}
-    for row in media_rows:
-        data = dict(row); by_message.setdefault(int(data.pop("message_id")), []).append(data)
+    conn = get_conn()
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        media_rows = conn.execute(f"""
+            SELECT id,message_id,fid,media_type,kind,orig_url,local_path,status,file_size,last_error
+            FROM message_media WHERE message_id IN ({placeholders}) ORDER BY id
+        """, chunk).fetchall()
+        for row in media_rows:
+            data = dict(row); by_message.setdefault(int(data.pop("message_id")), []).append(data)
     for item in items:
         item["media"] = by_message.get(int(item["id"]), [])
     return items
@@ -1027,6 +1343,10 @@ def get_messages(gid: int | None = None, uid: int | None = None, limit: int = 50
         if len(query) >= 3 and get_config("search_v2_ready", "0") == "1":
             joins.append("JOIN messages_fts_v2 sf ON sf.rowid=m.id")
             where.append("messages_fts_v2 MATCH ?"); vals.append(f'"{query.replace(chr(34), chr(34)*2)}"')
+        elif (len(query) == 2 and not _BIGRAM_SPLIT_RE.search(query.lower())
+              and get_config("search_bigram_ready", "0") == "1"):
+            joins.append("JOIN messages_fts_bigram sb ON sb.rowid=m.id")
+            where.append("messages_fts_bigram MATCH ?"); vals.append(f'"{query.lower().replace(chr(34), chr(34)*2)}"')
         elif get_config("search_short_ready", "0") == "1":
             joins.append("JOIN message_search_short ss ON ss.message_id=m.id")
             where.append("(ss.text LIKE ? OR ss.sender_name LIKE ?)")
@@ -1106,8 +1426,21 @@ def get_message_context(mid: str, direction: str = "around", limit: int = 50,
 
 
 def get_message(mid: str) -> dict | None:
-    row = get_conn().execute("SELECT * FROM messages WHERE mid=?", (mid,)).fetchone()
-    return _decode_message(row) if row else None
+    conn = get_conn()
+    row = conn.execute("SELECT * FROM messages WHERE mid=?", (mid,)).fetchone()
+    if not row:
+        return None
+    item = _decode_message(row)
+    if not item.get("raw_json"):
+        raw_row = conn.execute(
+            "SELECT raw_zlib FROM message_raw WHERE message_id=?", (item["id"],)
+        ).fetchone()
+        if raw_row and raw_row[0]:
+            try:
+                item["raw_json"] = zlib.decompress(raw_row[0]).decode("utf-8")
+            except Exception:
+                pass
+    return item
 
 
 def get_media(media_id: int) -> dict | None:
@@ -1206,9 +1539,7 @@ def create_job(kind: str, trigger_source: str = "manual", priority: int = 0) -> 
     return dict(conn.execute("SELECT * FROM jobs WHERE id=?", (cur.lastrowid,)).fetchone())
 
 
-def get_job(job_id: int) -> dict | None:
-    row = get_conn().execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
-    if not row: return None
+def _decode_job(row: sqlite3.Row) -> dict:
     item = dict(row)
     for key in ("progress_json", "result_json"):
         try: item[key.removesuffix("_json")] = json.loads(item.pop(key) or "{}")
@@ -1216,11 +1547,28 @@ def get_job(job_id: int) -> dict | None:
     return item
 
 
+def get_job(job_id: int) -> dict | None:
+    row = get_conn().execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+    return _decode_job(row) if row else None
+
+
 def list_jobs(limit: int = 30) -> list[dict]:
     rows = get_conn().execute(
-        "SELECT id FROM jobs ORDER BY id DESC LIMIT ?", (max(1, min(limit, 200)),)
+        "SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (max(1, min(limit, 200)),)
     ).fetchall()
-    return [item for row in rows if (item := get_job(int(row[0])))]
+    return [_decode_job(row) for row in rows]
+
+
+def prune_old_jobs(keep_days: int = 7) -> int:
+    """Prune finished jobs older than keep_days so the jobs table stays compact."""
+    cutoff = int((time.time() - max(1, keep_days) * 86400) * 1000)
+    with _write_lock:
+        cur = get_conn().execute(
+            "DELETE FROM jobs WHERE status IN ('succeeded','failed','cancelled') AND created_at<?",
+            (cutoff,),
+        )
+        get_conn().commit()
+        return cur.rowcount
 
 
 def recover_interrupted_jobs():
@@ -1311,6 +1659,174 @@ def rebuild_search_index() -> int:
     return int(conn.execute("SELECT COUNT(*) FROM messages_fts_v2").fetchone()[0])
 
 
+def rebuild_senders_table() -> int:
+    """Populate the materialized senders table once on upgrade."""
+    conn = get_conn()
+    if get_config("senders_ready", "0") == "1":
+        return 0
+    with _write_lock:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("DELETE FROM senders")
+            conn.execute("""
+                INSERT INTO senders(uid,name,avatar,message_count,last_message_at)
+                SELECT m.sender_id,
+                       COALESCE((SELECT m2.sender_name FROM messages m2
+                                 WHERE m2.sender_id=m.sender_id AND m2.sender_name!=''
+                                 ORDER BY m2.created_at DESC,m2.id DESC LIMIT 1),''),
+                       COALESCE((SELECT m3.sender_avatar FROM messages m3
+                                 WHERE m3.sender_id=m.sender_id AND m3.sender_avatar!=''
+                                 ORDER BY m3.created_at DESC,m3.id DESC LIMIT 1),''),
+                       COUNT(*),
+                       MAX(m.created_at)
+                FROM messages m
+                WHERE m.sender_id>0
+                GROUP BY m.sender_id
+            """)
+            now = int(time.time() * 1000)
+            conn.execute("""
+                INSERT INTO config(key,value,updated_at) VALUES('senders_ready','1',?)
+                ON CONFLICT(key) DO UPDATE SET value='1',updated_at=excluded.updated_at
+            """, (now,))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return int(conn.execute("SELECT COUNT(*) FROM senders").fetchone()[0])
+
+
+def rebuild_stats_hourly() -> int:
+    """Populate the pre-aggregated stats_hourly table once on upgrade."""
+    conn = get_conn()
+    if get_config("stats_hourly_ready", "0") == "1":
+        return 0
+    with _write_lock:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("DELETE FROM stats_hourly")
+            conn.execute("""
+                INSERT INTO stats_hourly(gid,day,weekday,hour,msg_type_name,msg_count)
+                SELECT gid,
+                       strftime('%Y-%m-%d',created_at/1000,'unixepoch','+8 hours'),
+                       CAST(strftime('%w',created_at/1000,'unixepoch','+8 hours') AS INTEGER),
+                       CAST(strftime('%H',created_at/1000,'unixepoch','+8 hours') AS INTEGER),
+                       COALESCE(NULLIF(msg_type_name,''),'其他'),
+                       COUNT(*)
+                FROM messages
+                GROUP BY gid,
+                         strftime('%Y-%m-%d',created_at/1000,'unixepoch','+8 hours'),
+                         CAST(strftime('%w',created_at/1000,'unixepoch','+8 hours') AS INTEGER),
+                         CAST(strftime('%H',created_at/1000,'unixepoch','+8 hours') AS INTEGER),
+                         COALESCE(NULLIF(msg_type_name,''),'其他')
+            """)
+            now = int(time.time() * 1000)
+            conn.execute("""
+                INSERT INTO config(key,value,updated_at) VALUES('stats_hourly_ready','1',?)
+                ON CONFLICT(key) DO UPDATE SET value='1',updated_at=excluded.updated_at
+            """, (now,))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return int(conn.execute("SELECT COUNT(*) FROM stats_hourly").fetchone()[0])
+
+
+def rebuild_bigram_index(batch_size: int = 10_000) -> int:
+    """Incrementally build the 2-gram FTS5 index for fast 2-char Chinese/ASCII search."""
+    conn = get_conn()
+    if get_config("search_bigram_ready", "0") == "1":
+        return 0
+    cursor_id = int(get_config("search_bigram_cursor", "0") or 0)
+    total_indexed = 0
+    while True:
+        rows = conn.execute(
+            "SELECT id,text,sender_name FROM messages WHERE id>? ORDER BY id LIMIT ?",
+            (cursor_id, batch_size),
+        ).fetchall()
+        if not rows:
+            # A capture can append rows between the read above and this commit.
+            # Publish readiness only while holding the writer lock and with no gap.
+            with _write_lock:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    if not conn.execute("SELECT 1 FROM messages WHERE id>? LIMIT 1",
+                                        (cursor_id,)).fetchone():
+                        set_config("search_bigram_ready", "1")
+                        return total_indexed
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+            continue
+        payload = []
+        for row in rows:
+            bg = _extract_bigrams(row[1] or "", row[2] or "")
+            if bg:
+                payload.append((int(row[0]), bg))
+        last_id = int(rows[-1][0])
+        with _write_lock:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if payload:
+                    conn.executemany(
+                        "INSERT INTO messages_fts_bigram(rowid,bigrams) VALUES(?,?)",
+                        payload,
+                    )
+                now = int(time.time() * 1000)
+                conn.execute("""
+                    INSERT INTO config(key,value,updated_at) VALUES('search_bigram_cursor',?,?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
+                """, (str(last_id), now))
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        cursor_id = last_id
+        total_indexed += len(payload)
+
+
+def migrate_raw_json_chunk(batch_size: int = 2000) -> int:
+    """Move a chunk of legacy messages.raw_json into zlib-compressed message_raw."""
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT id,raw_json FROM messages WHERE raw_json!='' LIMIT ?",
+        (max(1, min(batch_size, 10_000)),),
+    ).fetchall()
+    if not rows:
+        return 0
+    raw_rows = [(int(r[0]), zlib.compress(str(r[1]).encode("utf-8"), 6)) for r in rows]
+    ids = [(int(r[0]),) for r in rows]
+    with _write_lock:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.executemany(
+                "INSERT OR REPLACE INTO message_raw(message_id,raw_zlib) VALUES(?,?)",
+                raw_rows,
+            )
+            conn.executemany("UPDATE messages SET raw_json='' WHERE id=?", ids)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return len(rows)
+
+
+def get_storage_stats(db_path: str) -> dict[str, int]:
+    """O(1) storage size estimate without recursively stat()-ing the media tree."""
+    conn = get_conn()
+    try:
+        db_size = os.path.getsize(db_path)
+    except OSError:
+        db_size = 0
+    media_bytes = int(conn.execute(
+        "SELECT COALESCE(SUM(file_size),0) FROM message_media WHERE status='done'"
+    ).fetchone()[0] or 0)
+    avatar_bytes = int(conn.execute(
+        "SELECT COALESCE(SUM(file_size),0) FROM avatar_cache WHERE status='done'"
+    ).fetchone()[0] or 0)
+    return {"database": db_size, "media": media_bytes + avatar_bytes, "avatars": avatar_bytes}
+
+
 
 
 def start_crawl_run(job_id: int | None, trigger_source: str) -> int:
@@ -1337,26 +1853,53 @@ def get_stats(days: int = 30, gid: int | None = None) -> dict:
     if gid is not None:
         filters.append("gid=?"); params.append(gid)
     message_where = " AND ".join(filters)
+    prefixed_where = " AND ".join("m." + condition for condition in filters)
+
     def one(sql: str, values: list[Any] | tuple = ()) -> int:
         return int(conn.execute(sql, values).fetchone()[0] or 0)
-    daily = [dict(r) for r in conn.execute(f"""
-        SELECT strftime('%Y-%m-%d',created_at/1000,'unixepoch','+8 hours') day,COUNT(*) count
-        FROM messages WHERE {message_where} GROUP BY day ORDER BY day
-    """, params).fetchall()]
-    prefixed_where = " AND ".join("m." + condition for condition in filters)
+
+    use_hourly = get_config("stats_hourly_ready", "0") == "1"
+    if use_hourly:
+        since_day = "0000-00-00" if days <= 0 else datetime.fromtimestamp(since / 1000, tz=CST).strftime("%Y-%m-%d")
+        h_filters = ["day>=?"]; h_params: list[Any] = [since_day]
+        if gid is not None:
+            h_filters.append("gid=?"); h_params.append(gid)
+        h_where = " AND ".join(h_filters)
+        daily = [dict(r) for r in conn.execute(f"""
+            SELECT day,SUM(msg_count) count FROM stats_hourly WHERE {h_where}
+            GROUP BY day ORDER BY day
+        """, h_params).fetchall()]
+        message_types = [dict(r) for r in conn.execute(f"""
+            SELECT msg_type_name name,SUM(msg_count) count FROM stats_hourly WHERE {h_where}
+            GROUP BY msg_type_name ORDER BY count DESC LIMIT 10
+        """, h_params).fetchall()]
+        heatmap = [dict(r) for r in conn.execute(f"""
+            SELECT weekday,hour,SUM(msg_count) count FROM stats_hourly WHERE {h_where}
+            GROUP BY weekday,hour
+        """, h_params).fetchall()]
+        messages_total = sum(int(r["count"]) for r in daily)
+        groups_with_msgs = one(f"SELECT COUNT(DISTINCT gid) FROM stats_hourly WHERE {h_where}", h_params)
+    else:
+        daily = [dict(r) for r in conn.execute(f"""
+            SELECT strftime('%Y-%m-%d',created_at/1000,'unixepoch','+8 hours') day,COUNT(*) count
+            FROM messages WHERE {message_where} GROUP BY day ORDER BY day
+        """, params).fetchall()]
+        message_types = [dict(r) for r in conn.execute(f"""
+            SELECT COALESCE(NULLIF(msg_type_name,''),'其他') name,COUNT(*) count
+            FROM messages WHERE {message_where} GROUP BY name ORDER BY count DESC LIMIT 10
+        """, params).fetchall()]
+        heatmap = [dict(r) for r in conn.execute(f"""
+            SELECT CAST(strftime('%w',created_at/1000,'unixepoch','+8 hours') AS INTEGER) weekday,
+                   CAST(strftime('%H',created_at/1000,'unixepoch','+8 hours') AS INTEGER) hour,
+                   COUNT(*) count FROM messages WHERE {message_where} GROUP BY weekday,hour
+        """, params).fetchall()]
+        messages_total = one(f"SELECT COUNT(*) FROM messages WHERE {message_where}", params)
+        groups_with_msgs = one(f"SELECT COUNT(DISTINCT gid) FROM messages WHERE {message_where}", params)
+
     active_groups = [dict(r) for r in conn.execute(f"""
         SELECT g.gid,g.name,COUNT(m.id) count,COUNT(DISTINCT m.sender_id) users
         FROM groups g JOIN messages m ON m.gid=g.gid WHERE {prefixed_where}
         GROUP BY g.gid ORDER BY count DESC LIMIT 10
-    """, params).fetchall()]
-    message_types = [dict(r) for r in conn.execute(f"""
-        SELECT COALESCE(NULLIF(msg_type_name,''),'其他') name,COUNT(*) count
-        FROM messages WHERE {message_where} GROUP BY name ORDER BY count DESC LIMIT 10
-    """, params).fetchall()]
-    heatmap = [dict(r) for r in conn.execute(f"""
-        SELECT CAST(strftime('%w',created_at/1000,'unixepoch','+8 hours') AS INTEGER) weekday,
-               CAST(strftime('%H',created_at/1000,'unixepoch','+8 hours') AS INTEGER) hour,
-               COUNT(*) count FROM messages WHERE {message_where} GROUP BY weekday,hour
     """, params).fetchall()]
     watched_filter = "m.created_at>=?" + (" AND m.gid=?" if gid is not None else "")
     watched_trends = [dict(r) for r in conn.execute(f"""
@@ -1368,14 +1911,21 @@ def get_stats(days: int = 30, gid: int | None = None) -> dict:
     target_count = one("SELECT COUNT(*) FROM target_groups WHERE enabled=1")
     if all_groups_enabled():
         target_count = one("SELECT COUNT(*) FROM groups")
+    media_counts = {str(r[0]): int(r[1]) for r in conn.execute(
+        "SELECT status,COUNT(*) FROM message_media GROUP BY status"
+    )}
     avatar_counts = {str(r[0]): int(r[1]) for r in conn.execute(
         "SELECT status,COUNT(*) FROM avatar_cache GROUP BY status"
     )}
+    if days <= 0 and gid is None and get_config("senders_ready", "0") == "1":
+        active_users = one("SELECT COUNT(*) FROM senders WHERE uid>0")
+    else:
+        active_users = one(f"SELECT COUNT(DISTINCT sender_id) FROM messages WHERE {message_where}", params)
     latest_run = conn.execute("SELECT * FROM crawl_runs ORDER BY started_at DESC LIMIT 1").fetchone()
     return {
-        "messages": one(f"SELECT COUNT(*) FROM messages WHERE {message_where}", params),
-        "active_users": one(f"SELECT COUNT(DISTINCT sender_id) FROM messages WHERE {message_where}", params),
-        "groups_with_msgs": one(f"SELECT COUNT(DISTINCT gid) FROM messages WHERE {message_where}", params),
+        "messages": messages_total,
+        "active_users": active_users,
+        "groups_with_msgs": groups_with_msgs,
         "groups_total": one("SELECT COUNT(*) FROM groups"),
         "target_groups": target_count,
         "watched_users": one("SELECT COUNT(*) FROM watched_users WHERE enabled=1"),
@@ -1383,10 +1933,10 @@ def get_stats(days: int = 30, gid: int | None = None) -> dict:
             SELECT COUNT(*) FROM watched_messages wm JOIN messages m ON m.id=wm.message_id
             WHERE {prefixed_where}
         """, params),
-        "media_done": one("SELECT COUNT(*) FROM message_media WHERE status='done'"),
-        "media_pending": one("SELECT COUNT(*) FROM message_media WHERE status='pending'"),
-        "media_failed": one("SELECT COUNT(*) FROM message_media WHERE status='failed'"),
-        "media_remote": one("SELECT COUNT(*) FROM message_media WHERE status='remote'"),
+        "media_done": media_counts.get("done", 0),
+        "media_pending": media_counts.get("pending", 0),
+        "media_failed": media_counts.get("failed", 0),
+        "media_remote": media_counts.get("remote", 0),
         "pending_alerts": one("SELECT COUNT(*) FROM alert_events WHERE status='pending'"),
         "system_alerts": one("SELECT COUNT(*) FROM system_alerts WHERE status='unread'"),
         "avatar_done": avatar_counts.get("done", 0),
@@ -1398,11 +1948,21 @@ def get_stats(days: int = 30, gid: int | None = None) -> dict:
     }
 
 
-def get_export_messages(uid: int) -> list[dict]:
-    rows = get_conn().execute("""
-        SELECT m.*,COALESCE(g.name,m.group_name) resolved_group_name
-        FROM watched_messages wm JOIN messages m ON m.id=wm.message_id
-        LEFT JOIN groups g ON g.gid=m.gid WHERE wm.uid=?
-        ORDER BY m.created_at,m.mid
-    """, (uid,)).fetchall()
-    return [_decode_message(r) for r in rows]
+def get_export_messages(uid: int, since_id: int = 0) -> list[dict]:
+    if since_id > 0:
+        rows = get_conn().execute(f"""
+            SELECT {MESSAGE_LIST_COLUMNS},COALESCE(g.name,m.group_name) resolved_group_name
+            FROM watched_messages wm JOIN messages m ON m.id=wm.message_id
+            LEFT JOIN groups g ON g.gid=m.gid
+            WHERE wm.uid=? AND m.id>?
+            ORDER BY m.created_at,m.mid
+        """, (uid, since_id)).fetchall()
+    else:
+        rows = get_conn().execute(f"""
+            SELECT {MESSAGE_LIST_COLUMNS},COALESCE(g.name,m.group_name) resolved_group_name
+            FROM watched_messages wm JOIN messages m ON m.id=wm.message_id
+            LEFT JOIN groups g ON g.gid=m.gid WHERE wm.uid=?
+            ORDER BY m.created_at,m.mid
+        """, (uid,)).fetchall()
+    items = [_decode_message(r, load_media=False) for r in rows]
+    return _attach_media(items)

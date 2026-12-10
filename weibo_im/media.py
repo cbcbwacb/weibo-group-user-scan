@@ -7,14 +7,18 @@ import json
 import hashlib
 import logging
 import threading
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlparse
 
 import requests
+from requests.adapters import HTTPAdapter
 import urllib3
 
+from .auth import is_weibo_cookie_url
 from .db import (
-    update_media_status, update_message_media_local_path,
+    update_media_status, update_media_status_batch, update_message_media_local_path,
     get_pending_media, get_expired_local_media, get_protected_local_media_paths,
     mark_media_remote, media_retention_cutoff_ms,
 )
@@ -27,6 +31,21 @@ MEDIA_ROOT = Path(__file__).resolve().parent.parent / "media"
 PREVIEW_CACHE_TTL_SECONDS = 24 * 60 * 60
 PREVIEW_CACHE_MAX_BYTES = 50 * 1024 * 1024
 _media_io_lock = threading.RLock()
+_session_local = threading.local()
+_last_preview_cleanup_at: float = 0.0
+
+
+def _get_session() -> requests.Session:
+    session = getattr(_session_local, "session", None)
+    if session is None:
+        session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        session.verify = False
+        session.headers.update(HEADERS)
+        _session_local.session = session
+    return session
 
 # User-Agent 与 API 一致
 HEADERS = {
@@ -66,8 +85,8 @@ def _patch_ext_from_response(local_path: str, content_type: str,
         m = re.search(r'filename\*?=(?:UTF-8\'\')?\"?([^\"\n;]+)', content_disposition)
         if m:
             name = m.group(1)
-            name = unquote(name)
-            if name:
+            name = unquote(name).replace("\\", "/").rsplit("/", 1)[-1]
+            if name not in ("", ".", "..") and "\x00" not in name:
                 new_path = os.path.join(save_dir, name)
                 if not os.path.isfile(new_path) and os.path.isfile(local_path):
                     os.rename(local_path, new_path)
@@ -126,23 +145,21 @@ def set_cookie(c: str):
 
 def download_file(fid: str, url: str, media_type: int,
                   timeout: int = 25) -> dict:
-    with _media_io_lock:
-        return _download_file_locked(fid, url, media_type, timeout)
+    return _download_file_impl(fid, url, media_type, timeout)
 
 
-def _download_file_locked(fid: str, url: str, media_type: int,
-                          timeout: int = 25) -> dict:
+def _download_file_impl(fid: str, url: str, media_type: int,
+                        timeout: int = 25) -> dict:
     """下载单个媒体文件，返回 {status, local_path, file_size, md5}"""
-    # 确定文件类型和扩展名
+    if not fid or fid in (".", "..") or any(ch in fid for ch in ("/", "\\", "\x00")):
+        return {"status": "failed", "local_path": "", "file_size": 0, "md5": ""}
     file_type, ext = _file_ext_from_url(url, media_type)
 
-    # 目标路径
     sub = "files" if file_type == "file" else ("videos" if file_type == "video" else "images")
     save_dir = MEDIA_ROOT / sub
     save_dir.mkdir(parents=True, exist_ok=True)
     local_path = str(save_dir / f"{fid}{ext}")
 
-    # 如果已存在则跳过
     if os.path.isfile(local_path) and os.path.getsize(local_path) > 0:
         file_size = os.path.getsize(local_path)
         md5 = _calc_md5(local_path)
@@ -155,67 +172,90 @@ def _download_file_locked(fid: str, url: str, media_type: int,
             f.write(f"redpacket fid={fid}")
         return {"status": "done", "local_path": local_path, "file_size": 0, "md5": ""}
 
+    temporary = None
     try:
-        log.info("下载: %s", url)
-        h = dict(HEADERS)
-        ck = get_cookie_or_default()
+        log.info("下载媒体文件")
+        h = {}
+        ck = get_cookie_or_default() if is_weibo_cookie_url(url) else ""
         if ck:
             h["Cookie"] = ck
-        resp = requests.get(
+        resp = _get_session().get(
             url,
             headers=h,
             timeout=timeout,
-            verify=False,
+            verify=bool(ck),
             stream=True,
         )
-        if resp.status_code != 200:
-            log.warning("下载失败 [HTTP %d]: %s", resp.status_code, url)
-            return {"status": "failed", "local_path": "", "file_size": 0, "md5": ""}
+        try:
+            if resp.status_code != 200:
+                log.warning("下载失败 [HTTP %d]: %s", resp.status_code, url)
+                return {"status": "failed", "local_path": "", "file_size": 0, "md5": ""}
 
-        # 写入文件
-        file_size = 0
-        with open(local_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=8192):
-                if chunk:
-                    f.write(chunk)
-                    file_size += len(chunk)
+            file_size = 0
+            digest = hashlib.md5()
+            with tempfile.NamedTemporaryFile(dir=save_dir, prefix=".download-", suffix=".part", delete=False) as f:
+                temporary = Path(f.name)
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if chunk:
+                        f.write(chunk)
+                        digest.update(chunk)
+                        file_size += len(chunk)
 
-        # 根据响应头修正扩展名
-        ct = resp.headers.get("Content-Type", "")
-        cd = resp.headers.get("Content-Disposition", "")
-        corrected_path = _patch_ext_from_response(local_path, ct, cd, fid)
-        if corrected_path != local_path:
-            local_path = corrected_path
+            ct = resp.headers.get("Content-Type", "")
+            cd = resp.headers.get("Content-Disposition", "")
+        finally:
+            resp.close()
 
-        md5 = _calc_md5(local_path)
+        if not file_size:
+            raise ValueError("微博媒体文件为空")
+        with _media_io_lock:
+            temporary.replace(local_path)
+            corrected_path = _patch_ext_from_response(local_path, ct, cd, fid)
+            if corrected_path != local_path:
+                local_path = corrected_path
+
+        md5 = digest.hexdigest()
         log.info("下载完成: %s (%d bytes)", local_path, file_size)
         return {"status": "done", "local_path": local_path,
                 "file_size": file_size, "md5": md5}
 
     except Exception as e:
-        log.error("下载异常: %s — %s", url, e)
+        log.error("媒体下载异常: %s", type(e).__name__)
         return {"status": "failed", "local_path": "", "file_size": 0, "md5": ""}
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
-def download_pending(limit: int = 10, cookie: str = "", include_failed: bool = False):
-    """下载 pending 状态的媒体文件"""
-    with _media_io_lock:
-        if cookie:
-            set_cookie(cookie)
-        get_cookie_or_default()  # 确保 cookie 被加载
-        files = get_pending_media(limit, include_failed=include_failed)
-        for f in files:
-            result = download_file(f["fid"], f["orig_url"], f["media_type"])
-            update_media_status(
-                f["fid"],
-                status=result["status"],
-                local_path=result["local_path"],
-                file_size=result["file_size"],
-                md5=result["md5"],
-            )
-            # 回写 messages 的 media_local_path
-            if result["status"] == "done" and f["mid"]:
-                update_message_media_local_path(f["mid"], result["local_path"])
+def download_pending(limit: int = 24, cookie: str = "", include_failed: bool = False,
+                     max_workers: int = 8):
+    """并发下载 pending 状态的媒体文件，并在单事务内批量更新数据库"""
+    if cookie:
+        set_cookie(cookie)
+    get_cookie_or_default()
+    files = get_pending_media(limit, include_failed=include_failed)
+    if not files:
+        return 0
+
+    def _worker(item: dict) -> dict:
+        result = download_file(item["fid"], item["orig_url"], item["media_type"])
+        return {
+            "fid": item["fid"],
+            "mid": item.get("mid", ""),
+            "status": result["status"],
+            "local_path": result["local_path"],
+            "file_size": result["file_size"],
+            "md5": result["md5"],
+        }
+
+    workers = max(1, min(max_workers, len(files)))
+    if workers == 1:
+        updates = [_worker(f) for f in files]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            updates = list(pool.map(_worker, files))
+
+    update_media_status_batch(updates)
     return len(files)
 
 
@@ -280,8 +320,13 @@ def cache_remote_image_preview(media_id: int, url: str,
     if parsed.hostname.lower() in ("localhost", "127.0.0.1", "::1"):
         raise ValueError("图片网络地址不可用")
 
-    with _media_io_lock:
+    global _last_preview_cleanup_at
+    now_mono = time.monotonic()
+    if now_mono - _last_preview_cleanup_at > 600:
         cleanup_expired_preview_cache()
+        _last_preview_cleanup_at = now_mono
+
+    with _media_io_lock:
         candidates = _preview_cache_candidates(media_id)
         if candidates:
             path = max(candidates, key=lambda item: item.stat().st_mtime)
@@ -289,43 +334,44 @@ def cache_remote_image_preview(media_id: int, url: str,
             return {"path": str(path), "content_type": _content_type_for_preview(path),
                     "cached": True, "expires_at": int((time.time() + PREVIEW_CACHE_TTL_SECONDS) * 1000)}
 
-        root = _preview_cache_dir(); root.mkdir(parents=True, exist_ok=True)
-        temporary = root / f"{int(media_id)}.part"
-        h = dict(HEADERS)
-        cookie = get_cookie_or_default()
-        if cookie:
-            h["Cookie"] = cookie
-        response = None
-        try:
-            response = requests.get(url, headers=h, timeout=timeout, verify=False, stream=True)
-            if response.status_code != 200:
-                raise RuntimeError(f"网络原图加载失败（HTTP {response.status_code}）")
-            content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
-            if not content_type.startswith("image/"):
-                raise RuntimeError("网络地址返回的不是图片")
-            size = 0
-            with open(temporary, "wb") as output:
-                for chunk in response.iter_content(chunk_size=64 * 1024):
-                    if not chunk:
-                        continue
-                    size += len(chunk)
-                    if size > PREVIEW_CACHE_MAX_BYTES:
-                        raise RuntimeError("网络原图超过 50 MB，已停止加载")
-                    output.write(chunk)
-            if size <= 0:
-                raise RuntimeError("网络原图内容为空")
-            destination = root / f"{int(media_id)}{_preview_extension(content_type)}"
+    root = _preview_cache_dir(); root.mkdir(parents=True, exist_ok=True)
+    temporary = root / f"{int(media_id)}.{threading.get_ident()}.part"
+    h = dict(HEADERS)
+    cookie = get_cookie_or_default() if is_weibo_cookie_url(url) else ""
+    if cookie:
+        h["Cookie"] = cookie
+    response = None
+    try:
+        response = requests.get(url, headers=h, timeout=timeout, verify=bool(cookie), stream=True)
+        if response.status_code != 200:
+            raise RuntimeError(f"网络原图加载失败（HTTP {response.status_code}）")
+        content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        if not content_type.startswith("image/"):
+            raise RuntimeError("网络地址返回的不是图片")
+        size = 0
+        with open(temporary, "wb") as output:
+            for chunk in response.iter_content(chunk_size=64 * 1024):
+                if not chunk:
+                    continue
+                size += len(chunk)
+                if size > PREVIEW_CACHE_MAX_BYTES:
+                    raise RuntimeError("网络原图超过 50 MB，已停止加载")
+                output.write(chunk)
+        if size <= 0:
+            raise RuntimeError("网络原图内容为空")
+        destination = root / f"{int(media_id)}{_preview_extension(content_type)}"
+        with _media_io_lock:
             for old in _preview_cache_candidates(media_id):
                 old.unlink(missing_ok=True)
             os.replace(temporary, destination)
-            return {"path": str(destination), "content_type": content_type,
-                    "cached": False, "expires_at": int((time.time() + PREVIEW_CACHE_TTL_SECONDS) * 1000)}
-        except Exception:
-            temporary.unlink(missing_ok=True)
-            raise
-        finally:
-            if response is not None:
-                response.close()
+        return {"path": str(destination), "content_type": content_type,
+                "cached": False, "expires_at": int((time.time() + PREVIEW_CACHE_TTL_SECONDS) * 1000)}
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
+    finally:
+        if response is not None:
+            response.close()
 
 
 def _content_type_for_preview(path: Path) -> str:
